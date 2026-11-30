@@ -489,11 +489,15 @@ func main() {
 			args = append(args, a)
 		}
 	}
+	if t := inTunnel(); t != "" {
+		s := ", this one will be nested inside it"
+		if len(args) != 1 {
+			s = ""
+		}
+		warn("Already inside tunnel %s%s.", t, s)
+	}
 	if len(args) != 1 {
 		fatalf("%s", usage)
-	}
-	if t := inTunnel(); t != "" {
-		warn("Already inside tunnel %s, this one will be nested inside it.", t)
 	}
 	path := args[0]
 	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
