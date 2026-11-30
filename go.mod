@@ -1,4 +1,4 @@
-module pbwg
+module ppwg
 
 go 1.26.0
 
