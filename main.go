@@ -182,8 +182,24 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 	must("read "+path, err)
 	defer f.Close()
 	mtu = 1420
-	var b strings.Builder
-	sec := ""
+	var dev, out, pb strings.Builder
+	sec, pk, nip := "", "", 0
+	flush := func() {
+		if sec != "peer" {
+			return
+		}
+		n := len(peers) + 1
+		if pk == "" {
+			fatalf("No PublicKey for peer %d in %s.", n, path)
+		}
+		if nip == 0 {
+			fatalf("No AllowedIPs for peer %d in %s.", n, path)
+		}
+		peers = append(peers, pk)
+		fmt.Fprintf(&out, "public_key=%s\n%s", pk, pb.String())
+		pk, nip = "", 0
+		pb.Reset()
+	}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(strings.SplitN(sc.Text(), "#", 2)[0])
@@ -191,6 +207,7 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
+			flush()
 			sec = strings.ToLower(strings.Trim(line, "[]"))
 			continue
 		}
@@ -201,7 +218,7 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
 		switch sec + "." + k {
 		case "interface.privatekey":
-			fmt.Fprintf(&b, "private_key=%s\n", hx("PrivateKey", v))
+			fmt.Fprintf(&dev, "private_key=%s\n", hx("PrivateKey", v))
 		case "interface.address":
 			for _, s := range list(v) {
 				a, err := netip.ParseAddr(strings.SplitN(s, "/", 2)[0])
@@ -221,34 +238,34 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 				fatalf("Invalid MTU %q.", v)
 			}
 		case "peer.publickey":
-			h := hx("PublicKey", v)
-			peers = append(peers, h)
-			fmt.Fprintf(&b, "public_key=%s\n", h)
+			pk = hx("PublicKey", v)
 		case "peer.presharedkey":
-			fmt.Fprintf(&b, "preshared_key=%s\n", hx("PresharedKey", v))
+			fmt.Fprintf(&pb, "preshared_key=%s\n", hx("PresharedKey", v))
 		case "peer.endpoint":
 			ua, err := net.ResolveUDPAddr("udp", v)
 			if err != nil {
 				fatalf("Cannot resolve Endpoint %q: %s.", v, why(err))
 			}
 			ap := ua.AddrPort()
-			fmt.Fprintf(&b, "endpoint=%s\n", netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+			fmt.Fprintf(&pb, "endpoint=%s\n", netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
 		case "peer.allowedips":
 			for _, s := range list(v) {
 				p, err := netip.ParsePrefix(s)
 				if err != nil {
 					fatalf("Invalid AllowedIPs %q.", s)
 				}
-				fmt.Fprintf(&b, "allowed_ip=%s\n", p.Masked())
+				fmt.Fprintf(&pb, "allowed_ip=%s\n", p.Masked())
+				nip++
 				if r := p.Masked().String(); !slices.Contains(routes, r) {
 					routes = append(routes, r)
 				}
 			}
 		case "peer.persistentkeepalive":
-			fmt.Fprintf(&b, "persistent_keepalive_interval=%s\n", v)
+			fmt.Fprintf(&pb, "persistent_keepalive_interval=%s\n", v)
 		}
 	}
 	must("read "+path, sc.Err())
+	flush()
 	if len(addrs) == 0 {
 		fatalf("No Address in the [Interface] section of %s.", path)
 	}
@@ -258,7 +275,19 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 	if len(dns) == 0 {
 		dns = []string{"1.1.1.1"}
 	}
-	return addrs, dns, mtu, b.String(), peers, routes
+	for _, d := range dns {
+		if !routed(netip.MustParseAddr(d), addrs, routes) {
+			fmt.Fprintf(os.Stderr, "\x1b[33mWarning: DNS server %s is not routed through the tunnel (check AllowedIPs and Address), so DNS lookups will fail.\x1b[0m\n", d)
+		}
+	}
+	return addrs, dns, mtu, dev.String() + out.String(), peers, routes
+}
+
+func routed(a netip.Addr, addrs, routes []string) bool {
+	if !slices.ContainsFunc(addrs, func(s string) bool { return netip.MustParsePrefix(s).Addr().Is4() == a.Is4() }) {
+		return false
+	}
+	return slices.ContainsFunc(routes, func(s string) bool { return netip.MustParsePrefix(s).Contains(a) })
 }
 
 func must(what string, err error) {
@@ -397,13 +426,38 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 	if run != "" {
 		argv = append(argv, "-c", run)
 	}
+	os.Setenv("PBWG", host)
 	must("run "+sh, syscall.Exec(sh, argv, os.Environ()))
+}
+
+func inTunnel() string {
+	if t := os.Getenv("PBWG"); t != "" {
+		return t
+	}
+	m, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return ""
+	}
+	for l := range strings.SplitSeq(string(m), "\n") {
+		f := strings.Fields(l)
+		if len(f) < 5 {
+			continue
+		}
+		if src, ok := strings.CutSuffix(f[3], "//deleted"); ok && strings.HasPrefix(filepath.Base(src), "pbwg") {
+			h, _ := os.Hostname()
+			return h
+		}
+	}
+	return ""
 }
 
 func main() {
 	if len(os.Args) == 8 && os.Args[1] == "__ns" {
 		mtu, _ := strconv.Atoi(os.Args[2])
 		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], list(os.Args[6]), os.Args[7])
+	}
+	if t := inTunnel(); t != "" {
+		fatalf("Already inside a pbwg tunnel (%s). Exit it before starting another.", t)
 	}
 	var args []string
 	run := ""
@@ -508,7 +562,7 @@ func main() {
 	}
 	cmd.Wait()
 	dev.Close()
-	info("35", "Tunnel closed.")
+	info("35", "Tunnel "+hostname(path)+" closed.")
 	os.Exit(exitCode(cmd.ProcessState))
 }
 

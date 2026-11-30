@@ -67,8 +67,8 @@ This uses a standard Wireguard config with one `[Interface]` section and one or 
   Optional: DNS, MTU
   
 [Peer]
-  Required: PublicKey, Endpoint
-  Optional: AllowedIPs, PresharedKey, PersistentKeepalive
+  Required: PublicKey, Endpoint, AllowedIPs
+  Optional: PresharedKey, PersistentKeepalive
 ```
 
 Note: `wg-quick` keys like `PostUp`, `Table` and `ListenPort` are not supported.
