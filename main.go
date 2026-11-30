@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -130,7 +131,7 @@ func hx(field, b64 string) string {
 
 func list(v string) []string {
 	var out []string
-	for _, s := range strings.Split(v, ",") {
+	for s := range strings.SplitSeq(v, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			out = append(out, s)
 		}
@@ -149,7 +150,7 @@ func hostname(path string) string {
 		h = h[:63]
 	}
 	if h = strings.Trim(h, "-"); h == "" {
-		return "wgcli"
+		return "pbwg"
 	}
 	return h
 }
@@ -273,7 +274,7 @@ func try(what string, err error) {
 }
 
 func bind(target, data string) error {
-	f, err := os.CreateTemp("", "wgcli")
+	f, err := os.CreateTemp("", "pbwg")
 	if err != nil {
 		return err
 	}
@@ -318,6 +319,18 @@ func vethfd(mtu int) (int, error) {
 	}
 	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err == nil {
 		err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: unix.ETH_P_ALL << 8, Ifindex: p.Index})
+	}
+	if err == nil {
+		ev := [2]uint32{0x17, 0}
+		ifr := struct {
+			name [unix.IFNAMSIZ]byte
+			data unsafe.Pointer
+			_    [16]byte
+		}{data: unsafe.Pointer(&ev)}
+		copy(ifr.name[:], "wg0")
+		if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&ifr))); e != 0 {
+			err = e
+		}
 	}
 	if err != nil {
 		unix.Close(fd)
@@ -495,7 +508,7 @@ func main() {
 	}
 	cmd.Wait()
 	dev.Close()
-	info("94", "Tunnel closed.")
+	info("35", "Tunnel closed.")
 	os.Exit(exitCode(cmd.ProcessState))
 }
 
