@@ -159,7 +159,7 @@ func hostname(path string) string {
 		h = h[:63]
 	}
 	if h = strings.Trim(h, "-"); h == "" {
-		return "pbwg"
+		return "wg-netns"
 	}
 	return h
 }
@@ -318,7 +318,7 @@ func try(what string, err error) {
 
 func bind(target, data string) error {
 	dir := os.TempDir()
-	if err := unix.Mount("pbwg", dir, "tmpfs", 0, "mode=0755"); err != nil {
+	if err := unix.Mount("wg-netns", dir, "tmpfs", 0, "mode=0755"); err != nil {
 		return err
 	}
 	defer unix.Unmount(dir, unix.MNT_DETACH)
@@ -440,12 +440,12 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 	if run != "" {
 		argv = append(argv, "-c", run)
 	}
-	os.Setenv("PBWG", host)
+	os.Setenv("WG_NETNS", host)
 	must("run "+sh, syscall.Exec(sh, argv, os.Environ()))
 }
 
 func inTunnel() string {
-	if t := os.Getenv("PBWG"); t != "" {
+	if t := os.Getenv("WG_NETNS"); t != "" {
 		return t
 	}
 	m, err := os.ReadFile("/proc/self/mountinfo")
@@ -453,7 +453,7 @@ func inTunnel() string {
 		return ""
 	}
 	for l := range strings.SplitSeq(string(m), "\n") {
-		if _, fs, ok := strings.Cut(l, " - "); ok && strings.HasPrefix(fs, "tmpfs pbwg ") {
+		if _, fs, ok := strings.Cut(l, " - "); ok && strings.HasPrefix(fs, "tmpfs wg-netns ") {
 			h, _ := os.Hostname()
 			return h
 		}
