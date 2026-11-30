@@ -569,8 +569,8 @@ func main() {
 	if err := dev.Up(); err != nil {
 		fail("Cannot start WireGuard: %s.", why(err))
 	}
-	info("34", "Handshaking...")
-	if err := wait(dev, peers, 15*time.Second); err != nil {
+	info("34", "Connecting...")
+	if err := wait(dev, peers, 5*time.Second); err != nil {
 		fail("Handshake failed: %s.", why(err))
 	}
 	info("32", "Success! Tunnel up.")
@@ -587,7 +587,7 @@ func main() {
 	}
 	cmd.Wait()
 	dev.Close()
-	info("35", "Tunnel "+host+" closed.")
+	info("91", "Tunnel "+host+" closed.")
 	os.Exit(exitCode(cmd.ProcessState))
 }
 
