@@ -26,10 +26,13 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
+var mac = net.HardwareAddr{2, 0, 0, 0, 0, 1}
+
 type tunFile struct {
 	f   *os.File
 	mtu int
 	ev  chan tun.Event
+	eth bool
 }
 
 func (t *tunFile) File() *os.File           { return t.f }
@@ -40,17 +43,35 @@ func (t *tunFile) BatchSize() int           { return 1 }
 func (t *tunFile) Close() error             { close(t.ev); return t.f.Close() }
 
 func (t *tunFile) Read(bufs [][]byte, sizes []int, off int) (int, error) {
-	n, err := t.f.Read(bufs[0][off:])
-	if err != nil {
-		return 0, err
+	b, h := bufs[0], 0
+	if t.eth {
+		h = 14
 	}
-	sizes[0] = n
-	return 1, nil
+	for {
+		n, err := t.f.Read(b[off-h:])
+		if err != nil {
+			return 0, err
+		}
+		if h == 0 || n > h && (b[off-2] == 8 && b[off-1] == 0 || b[off-2] == 0x86 && b[off-1] == 0xdd) {
+			sizes[0] = n - h
+			return 1, nil
+		}
+	}
 }
 
 func (t *tunFile) Write(bufs [][]byte, off int) (int, error) {
 	for i, b := range bufs {
-		if _, err := t.f.Write(b[off:]); err != nil {
+		p := b[off:]
+		if t.eth {
+			p = b[off-14:]
+			copy(p, mac)
+			copy(p[6:], mac)
+			p[12], p[13] = 8, 0
+			if b[off]>>4 == 6 {
+				p[12], p[13] = 0x86, 0xdd
+			}
+		}
+		if _, err := t.f.Write(p); err != nil {
 			return i, err
 		}
 	}
@@ -156,9 +177,7 @@ func wait(dev *device.Device, peers []string, d time.Duration) error {
 
 func parse(path string) (addrs, dns []string, mtu int, uapi string, peers []string) {
 	f, err := os.Open(path)
-	if err != nil {
-		fatalf("Cannot read %s: %s.", path, why(err))
-	}
+	must("read "+path, err)
 	defer f.Close()
 	mtu = 1420
 	var b strings.Builder
@@ -220,9 +239,7 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers []stri
 			fmt.Fprintf(&b, "persistent_keepalive_interval=%s\n", v)
 		}
 	}
-	if err := sc.Err(); err != nil {
-		fatalf("Cannot read %s: %s.", path, why(err))
-	}
+	must("read "+path, sc.Err())
 	if len(addrs) == 0 {
 		fatalf("No Address in the [Interface] section of %s.", path)
 	}
@@ -241,29 +258,69 @@ func must(what string, err error) {
 	}
 }
 
+func try(what string, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Cannot %s: %s.\n", what, why(err))
+	}
+}
+
 func bind(target, data string) error {
 	f, err := os.CreateTemp("", "wgcli")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if err := f.Chmod(0o644); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err := f.WriteString(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
+	_, err = f.WriteString(data)
+	if err = errors.Join(err, f.Close(), os.Chmod(f.Name(), 0o644)); err != nil {
 		return err
 	}
 	return unix.Mount(f.Name(), target, "", unix.MS_BIND, "")
 }
 
+func tunfd() (int, error) {
+	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	ifr, _ := unix.NewIfreq("wg0")
+	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
+	if err = unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func vethfd(mtu int) (int, error) {
+	p := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "wg0p"}}
+	v := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "wg0", HardwareAddr: mac}, PeerName: p.Name, PeerMTU: uint32(mtu)}
+	err := netlink.LinkAdd(v)
+	if err == nil {
+		err = netlink.LinkSetARPOff(v)
+	}
+	if err == nil {
+		err = netlink.LinkSetUp(p)
+	}
+	if err != nil {
+		return -1, err
+	}
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err == nil {
+		err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: unix.ETH_P_ALL << 8, Ifindex: p.Index})
+	}
+	if err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
 func child(mtu int, addrs, dns []string, host, run string) {
-	must("make mounts private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
-	must("replace /etc/resolv.conf", bind("/etc/resolv.conf", "nameserver "+strings.Join(dns, "\nnameserver ")+"\n"))
+	try("make mounts private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
+	try("replace /etc/resolv.conf", bind("/etc/resolv.conf", "nameserver "+strings.Join(dns, "\nnameserver ")+"\n"))
 	if ns, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
 		ls := strings.Split(string(ns), "\n")
 		for i, l := range ls {
@@ -271,15 +328,14 @@ func child(mtu int, addrs, dns []string, host, run string) {
 				ls[i] = "hosts: files dns"
 			}
 		}
-		must("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", strings.Join(ls, "\n")))
+		try("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", strings.Join(ls, "\n")))
 	}
 	must("set the hostname", unix.Sethostname([]byte(host)))
-	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
-	must("open /dev/net/tun", err)
-	ifr, err := unix.NewIfreq("wg0")
+	fd, err := tunfd()
+	if err != nil {
+		fd, err = vethfd(mtu)
+	}
 	must("create wg0", err)
-	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
-	must("create wg0", unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr))
 	lo, err := netlink.LinkByName("lo")
 	must("find the loopback interface", err)
 	must("bring up the loopback interface", netlink.LinkSetUp(lo))
@@ -346,9 +402,7 @@ func main() {
 	path := args[0]
 	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
 		es, err := os.ReadDir(path)
-		if err != nil {
-			fatalf("Cannot read %s: %s.", path, why(err))
-		}
+		must("read "+path, err)
 		var cs []string
 		for _, e := range es {
 			if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
@@ -363,9 +417,7 @@ func main() {
 	}
 	addrs, dns, mtu, uapi, peers := parse(path)
 	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		fatalf("Cannot create a socket pair: %s.", why(err))
-	}
+	must("create a socket pair", err)
 	cf := os.NewFile(uintptr(sp[1]), "sock")
 	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), hostname(path), run)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdin, os.Stdout, os.Stderr, []*os.File{cf}
@@ -373,7 +425,7 @@ func main() {
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
-		AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN},
+		AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_NET_RAW},
 		Pdeathsig:   syscall.SIGKILL,
 	}
 	runtime.LockOSThread()
@@ -399,16 +451,17 @@ func main() {
 		fail("Namespace setup failed: %s.", why(err))
 	}
 	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
-	if err != nil || len(msgs) == 0 {
-		fail("Namespace setup failed.")
+	var fds []int
+	if err == nil && len(msgs) > 0 {
+		fds, err = unix.ParseUnixRights(&msgs[0])
 	}
-	fds, err := unix.ParseUnixRights(&msgs[0])
 	if err != nil || len(fds) == 0 {
 		fail("Namespace setup failed: wg0 was not received.")
 	}
+	_, serr := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_TYPE)
 	unix.SetNonblock(fds[0], true)
 	logger := &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf}
-	dev = device.NewDevice(&tunFile{os.NewFile(uintptr(fds[0]), "tun"), mtu, make(chan tun.Event)}, conn.NewDefaultBind(), logger)
+	dev = device.NewDevice(&tunFile{os.NewFile(uintptr(fds[0]), "tun"), mtu, make(chan tun.Event), serr == nil}, conn.NewDefaultBind(), logger)
 	if err := dev.IpcSet(uapi); err != nil {
 		fail("Cannot configure WireGuard: %s.", why(err))
 	}
