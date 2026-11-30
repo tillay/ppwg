@@ -28,6 +28,8 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
+const ifname = "wg0"
+
 var mac = net.HardwareAddr{2, 0, 0, 0, 0, 1}
 
 type tunFile struct {
@@ -39,7 +41,7 @@ type tunFile struct {
 
 func (t *tunFile) File() *os.File           { return t.f }
 func (t *tunFile) MTU() (int, error)        { return t.mtu, nil }
-func (t *tunFile) Name() (string, error)    { return "wg0", nil }
+func (t *tunFile) Name() (string, error)    { return ifname, nil }
 func (t *tunFile) Events() <-chan tun.Event { return t.ev }
 func (t *tunFile) BatchSize() int           { return 1 }
 func (t *tunFile) Close() error             { close(t.ev); return t.f.Close() }
@@ -111,9 +113,16 @@ func why(err error) string {
 }
 
 func info(c, s string) {
-	if quiet {
-		return
+	if !quiet {
+		say(c, s)
 	}
+}
+
+func warn(format string, a ...any) {
+	say("33", "Warning: "+fmt.Sprintf(format, a...))
+}
+
+func say(c, s string) {
 	pad := ""
 	if ws, err := unix.IoctlGetWinsize(int(os.Stderr.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
 		pad = strings.Repeat(" ", int(ws.Col)) + "\r"
@@ -261,7 +270,14 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 				}
 			}
 		case "peer.persistentkeepalive":
-			fmt.Fprintf(&pb, "persistent_keepalive_interval=%s\n", v)
+			if v == "off" {
+				break
+			}
+			n, err := strconv.ParseUint(v, 10, 16)
+			if err != nil {
+				fatalf("Invalid PersistentKeepalive %q.", v)
+			}
+			fmt.Fprintf(&pb, "persistent_keepalive_interval=%d\n", n)
 		}
 	}
 	must("read "+path, sc.Err())
@@ -275,19 +291,17 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 	if len(dns) == 0 {
 		dns = []string{"1.1.1.1"}
 	}
+	routes = slices.DeleteFunc(routes, func(r string) bool {
+		is4 := netip.MustParsePrefix(r).Addr().Is4()
+		return !slices.ContainsFunc(addrs, func(a string) bool { return netip.MustParsePrefix(a).Addr().Is4() == is4 })
+	})
 	for _, d := range dns {
-		if !routed(netip.MustParseAddr(d), addrs, routes) {
-			fmt.Fprintf(os.Stderr, "\x1b[33mWarning: DNS server %s is not routed through the tunnel (check AllowedIPs and Address), so DNS lookups will fail.\x1b[0m\n", d)
+		a := netip.MustParseAddr(d)
+		if !slices.ContainsFunc(routes, func(r string) bool { return netip.MustParsePrefix(r).Contains(a) }) {
+			warn("DNS server %s is not routed through the tunnel (check AllowedIPs and Address), so DNS lookups will fail.", d)
 		}
 	}
 	return addrs, dns, mtu, dev.String() + out.String(), peers, routes
-}
-
-func routed(a netip.Addr, addrs, routes []string) bool {
-	if !slices.ContainsFunc(addrs, func(s string) bool { return netip.MustParsePrefix(s).Addr().Is4() == a.Is4() }) {
-		return false
-	}
-	return slices.ContainsFunc(routes, func(s string) bool { return netip.MustParsePrefix(s).Contains(a) })
 }
 
 func must(what string, err error) {
@@ -298,21 +312,24 @@ func must(what string, err error) {
 
 func try(what string, err error) {
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Cannot %s: %s.\n", what, why(err))
+		warn("Cannot %s: %s.", what, why(err))
 	}
 }
 
 func bind(target, data string) error {
-	f, err := os.CreateTemp("", "pbwg")
-	if err != nil {
+	dir := os.TempDir()
+	if err := unix.Mount("pbwg", dir, "tmpfs", 0, "mode=0755"); err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	_, err = f.WriteString(data)
-	if err = errors.Join(err, f.Close(), os.Chmod(f.Name(), 0o644)); err != nil {
+	defer unix.Unmount(dir, unix.MNT_DETACH)
+	f := filepath.Join(dir, filepath.Base(target))
+	if err := os.WriteFile(f, []byte(data), 0o644); err != nil {
 		return err
 	}
-	return unix.Mount(f.Name(), target, "", unix.MS_BIND, "")
+	if err := os.Chmod(f, 0o644); err != nil {
+		return err
+	}
+	return unix.Mount(f, target, "", unix.MS_BIND, "")
 }
 
 func tunfd() (int, error) {
@@ -320,7 +337,7 @@ func tunfd() (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	ifr, _ := unix.NewIfreq("wg0")
+	ifr, _ := unix.NewIfreq(ifname)
 	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
 	if err = unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
 		unix.Close(fd)
@@ -330,8 +347,8 @@ func tunfd() (int, error) {
 }
 
 func vethfd(mtu int) (int, error) {
-	p := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "wg0p"}}
-	v := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "wg0", HardwareAddr: mac}, PeerName: p.Name, PeerMTU: uint32(mtu)}
+	p := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: ifname + "p"}}
+	v := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: ifname, HardwareAddr: mac}, PeerName: p.Name, PeerMTU: uint32(mtu)}
 	err := netlink.LinkAdd(v)
 	if err == nil {
 		err = netlink.LinkSetARPOff(v)
@@ -356,7 +373,7 @@ func vethfd(mtu int) (int, error) {
 			data unsafe.Pointer
 			_    [16]byte
 		}{data: unsafe.Pointer(&ev)}
-		copy(ifr.name[:], "wg0")
+		copy(ifr.name[:], ifname)
 		if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&ifr))); e != 0 {
 			err = e
 		}
@@ -378,41 +395,38 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 				ls[i] = "hosts: files dns"
 			}
 		}
-		try("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", strings.Join(ls, "\n")))
+		if s := strings.Join(ls, "\n"); s != string(ns) {
+			try("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", s))
+		}
 	}
 	must("set the hostname", unix.Sethostname([]byte(host)))
 	fd, err := tunfd()
 	if err != nil {
 		fd, err = vethfd(mtu)
 	}
-	must("create wg0", err)
+	must("create "+ifname, err)
 	lo, err := netlink.LinkByName("lo")
 	must("find the loopback interface", err)
 	must("bring up the loopback interface", netlink.LinkSetUp(lo))
-	l, err := netlink.LinkByName("wg0")
-	must("find wg0", err)
-	must("set the MTU of wg0", netlink.LinkSetMTU(l, mtu))
-	must("bring up wg0", netlink.LinkSetUp(l))
-	fam := map[int]bool{}
+	l, err := netlink.LinkByName(ifname)
+	must("find "+ifname, err)
+	must("set the MTU of "+ifname, netlink.LinkSetMTU(l, mtu))
+	must("bring up "+ifname, netlink.LinkSetUp(l))
 	for _, a := range addrs {
 		na, err := netlink.ParseAddr(a)
 		must("parse address "+a, err)
 		na.Flags = unix.IFA_F_NODAD
 		must("add address "+a, netlink.AddrAdd(l, na))
-		_, bits := na.Mask.Size()
-		fam[bits] = true
 	}
 	for _, r := range routes {
 		_, dst, err := net.ParseCIDR(r)
 		must("parse route "+r, err)
-		if _, bits := dst.Mask.Size(); fam[bits] {
-			must("add a route to "+r, netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Scope: netlink.SCOPE_LINK, Dst: dst}))
-		}
+		must("add a route to "+r, netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Scope: netlink.SCOPE_LINK, Dst: dst}))
 	}
 	gid := strconv.Itoa(os.Getgid())
 	os.WriteFile("/proc/sys/net/ipv4/ping_group_range", []byte(gid+" "+gid), 0)
 	must("drop privileges", unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0))
-	must("hand wg0 to WireGuard", unix.Sendmsg(3, []byte{0}, unix.UnixRights(fd), nil, 0))
+	must("hand "+ifname+" to WireGuard", unix.Sendmsg(3, []byte{0}, unix.UnixRights(fd), nil, 0))
 	unix.Close(fd)
 	if n, _ := unix.Read(3, make([]byte, 1)); n != 1 {
 		os.Exit(exitFail)
@@ -439,11 +453,7 @@ func inTunnel() string {
 		return ""
 	}
 	for l := range strings.SplitSeq(string(m), "\n") {
-		f := strings.Fields(l)
-		if len(f) < 5 {
-			continue
-		}
-		if src, ok := strings.CutSuffix(f[3], "//deleted"); ok && strings.HasPrefix(filepath.Base(src), "pbwg") {
+		if _, fs, ok := strings.Cut(l, " - "); ok && strings.HasPrefix(fs, "tmpfs pbwg ") {
 			h, _ := os.Hostname()
 			return h
 		}
@@ -452,28 +462,39 @@ func inTunnel() string {
 }
 
 func main() {
-	if len(os.Args) == 8 && os.Args[1] == "__ns" {
+	if _, err := unix.GetsockoptInt(3, unix.SOL_SOCKET, unix.SO_TYPE); err == nil && len(os.Args) == 8 && os.Args[1] == "__ns" {
 		mtu, _ := strconv.Atoi(os.Args[2])
 		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], list(os.Args[6]), os.Args[7])
 	}
-	if t := inTunnel(); t != "" {
-		fatalf("Already inside a pbwg tunnel (%s). Exit it before starting another.", t)
-	}
+	usage := fmt.Sprintf("Usage: %s [-s] <wg.conf|dir> [-c command]", os.Args[0])
 	var args []string
 	run := ""
 	for i := 1; i < len(os.Args); i++ {
 		switch a := os.Args[i]; {
 		case a == "-s":
 			quiet = true
-		case a == "-c" && i+1 < len(os.Args):
-			i++
-			run = os.Args[i]
+		case a == "-c":
+			rest := slices.Clone(os.Args[i+1:])
+			if len(rest) > 1 {
+				for j, r := range rest {
+					rest[j] = "'" + strings.ReplaceAll(r, "'", `'\''`) + "'"
+				}
+			}
+			if run = strings.Join(rest, " "); strings.TrimSpace(run) == "" {
+				fatalf("-c needs a command.\n%s", usage)
+			}
+			i = len(os.Args)
+		case len(a) > 1 && a[0] == '-':
+			fatalf("Unknown option %s.\n%s", a, usage)
 		default:
 			args = append(args, a)
 		}
 	}
 	if len(args) != 1 {
-		fatalf("Usage: %s [-s] <wg.conf|dir> [-c command]", os.Args[0])
+		fatalf("%s", usage)
+	}
+	if t := inTunnel(); t != "" {
+		warn("Already inside tunnel %s, this one will be nested inside it.", t)
 	}
 	path := args[0]
 	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
@@ -492,10 +513,11 @@ func main() {
 		info("36", "Using "+path+".")
 	}
 	addrs, dns, mtu, uapi, peers, routes := parse(path)
+	host := hostname(path)
 	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	must("create a socket pair", err)
 	cf := os.NewFile(uintptr(sp[1]), "sock")
-	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), hostname(path), strings.Join(routes, ","), run)
+	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), host, strings.Join(routes, ","), run)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdin, os.Stdout, os.Stderr, []*os.File{cf}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
@@ -532,7 +554,7 @@ func main() {
 		fds, err = unix.ParseUnixRights(&msgs[0])
 	}
 	if err != nil || len(fds) == 0 {
-		fail("Namespace setup failed: wg0 was not received.")
+		fail("Namespace setup failed: %s was not received.", ifname)
 	}
 	_, serr := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_TYPE)
 	unix.SetNonblock(fds[0], true)
@@ -544,11 +566,11 @@ func main() {
 	if err := dev.Up(); err != nil {
 		fail("Cannot start WireGuard: %s.", why(err))
 	}
-	info("33", "Handshaking...")
+	info("34", "Handshaking...")
 	if err := wait(dev, peers, 15*time.Second); err != nil {
 		fail("Handshake failed: %s.", why(err))
 	}
-	info("32", "Tunnel up.")
+	info("32", "Success! Tunnel up.")
 	signal.Ignore(os.Interrupt, syscall.SIGQUIT)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
@@ -562,7 +584,7 @@ func main() {
 	}
 	cmd.Wait()
 	dev.Close()
-	info("35", "Tunnel "+hostname(path)+" closed.")
+	info("35", "Tunnel "+host+" closed.")
 	os.Exit(exitCode(cmd.ProcessState))
 }
 
