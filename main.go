@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -175,7 +176,7 @@ func wait(dev *device.Device, peers []string, d time.Duration) error {
 	return fmt.Errorf("no response within %s", d)
 }
 
-func parse(path string) (addrs, dns []string, mtu int, uapi string, peers []string) {
+func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, routes []string) {
 	f, err := os.Open(path)
 	must("read "+path, err)
 	defer f.Close()
@@ -233,7 +234,14 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers []stri
 			fmt.Fprintf(&b, "endpoint=%s\n", netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
 		case "peer.allowedips":
 			for _, s := range list(v) {
-				fmt.Fprintf(&b, "allowed_ip=%s\n", s)
+				p, err := netip.ParsePrefix(s)
+				if err != nil {
+					fatalf("Invalid AllowedIPs %q.", s)
+				}
+				fmt.Fprintf(&b, "allowed_ip=%s\n", p.Masked())
+				if r := p.Masked().String(); !slices.Contains(routes, r) {
+					routes = append(routes, r)
+				}
 			}
 		case "peer.persistentkeepalive":
 			fmt.Fprintf(&b, "persistent_keepalive_interval=%s\n", v)
@@ -249,7 +257,7 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers []stri
 	if len(dns) == 0 {
 		dns = []string{"1.1.1.1"}
 	}
-	return addrs, dns, mtu, b.String(), peers
+	return addrs, dns, mtu, b.String(), peers, routes
 }
 
 func must(what string, err error) {
@@ -318,7 +326,7 @@ func vethfd(mtu int) (int, error) {
 	return fd, nil
 }
 
-func child(mtu int, addrs, dns []string, host, run string) {
+func child(mtu int, addrs, dns []string, host string, routes []string, run string) {
 	try("make mounts private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
 	try("replace /etc/resolv.conf", bind("/etc/resolv.conf", "nameserver "+strings.Join(dns, "\nnameserver ")+"\n"))
 	if ns, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
@@ -343,19 +351,20 @@ func child(mtu int, addrs, dns []string, host, run string) {
 	must("find wg0", err)
 	must("set the MTU of wg0", netlink.LinkSetMTU(l, mtu))
 	must("bring up wg0", netlink.LinkSetUp(l))
-	routed := map[int]bool{}
+	fam := map[int]bool{}
 	for _, a := range addrs {
 		na, err := netlink.ParseAddr(a)
 		must("parse address "+a, err)
 		na.Flags = unix.IFA_F_NODAD
 		must("add address "+a, netlink.AddrAdd(l, na))
-		if _, bits := na.Mask.Size(); !routed[bits] {
-			routed[bits] = true
-			must("add the default route", netlink.RouteAdd(&netlink.Route{
-				LinkIndex: l.Attrs().Index,
-				Scope:     netlink.SCOPE_LINK,
-				Dst:       &net.IPNet{IP: make(net.IP, bits/8), Mask: net.CIDRMask(0, bits)},
-			}))
+		_, bits := na.Mask.Size()
+		fam[bits] = true
+	}
+	for _, r := range routes {
+		_, dst, err := net.ParseCIDR(r)
+		must("parse route "+r, err)
+		if _, bits := dst.Mask.Size(); fam[bits] {
+			must("add a route to "+r, netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Scope: netlink.SCOPE_LINK, Dst: dst}))
 		}
 	}
 	gid := strconv.Itoa(os.Getgid())
@@ -379,9 +388,9 @@ func child(mtu int, addrs, dns []string, host, run string) {
 }
 
 func main() {
-	if len(os.Args) == 7 && os.Args[1] == "__ns" {
+	if len(os.Args) == 8 && os.Args[1] == "__ns" {
 		mtu, _ := strconv.Atoi(os.Args[2])
-		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], os.Args[6])
+		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], list(os.Args[6]), os.Args[7])
 	}
 	var args []string
 	run := ""
@@ -415,11 +424,11 @@ func main() {
 		path = cs[rand.IntN(len(cs))]
 		info("36", "Using "+path+".")
 	}
-	addrs, dns, mtu, uapi, peers := parse(path)
+	addrs, dns, mtu, uapi, peers, routes := parse(path)
 	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	must("create a socket pair", err)
 	cf := os.NewFile(uintptr(sp[1]), "sock")
-	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), hostname(path), run)
+	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), hostname(path), strings.Join(routes, ","), run)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdin, os.Stdout, os.Stderr, []*os.File{cf}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
