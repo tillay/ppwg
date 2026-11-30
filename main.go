@@ -28,7 +28,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-const ifname = "wg0"
+const ifname, tmpName, envName = "wg0", "wg-netns", "WG_NETNS"
 
 var mac = net.HardwareAddr{2, 0, 0, 0, 0, 1}
 
@@ -159,7 +159,7 @@ func hostname(path string) string {
 		h = h[:63]
 	}
 	if h = strings.Trim(h, "-"); h == "" {
-		return "wg-netns"
+		return tmpName
 	}
 	return h
 }
@@ -317,12 +317,11 @@ func try(what string, err error) {
 }
 
 func bind(target, data string) error {
-	dir := os.TempDir()
-	if err := unix.Mount("wg-netns", dir, "tmpfs", 0, "mode=0755"); err != nil {
+	if err := unix.Mount(tmpName, "/tmp", "tmpfs", 0, "mode=0755"); err != nil {
 		return err
 	}
-	defer unix.Unmount(dir, unix.MNT_DETACH)
-	f := filepath.Join(dir, filepath.Base(target))
+	defer unix.Unmount("/tmp", unix.MNT_DETACH)
+	f := filepath.Join("/tmp", filepath.Base(target))
 	if err := os.WriteFile(f, []byte(data), 0o644); err != nil {
 		return err
 	}
@@ -440,12 +439,12 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 	if run != "" {
 		argv = append(argv, "-c", run)
 	}
-	os.Setenv("WG_NETNS", host)
+	os.Setenv(envName, host)
 	must("run "+sh, syscall.Exec(sh, argv, os.Environ()))
 }
 
 func inTunnel() string {
-	if t := os.Getenv("WG_NETNS"); t != "" {
+	if t := os.Getenv(envName); t != "" {
 		return t
 	}
 	m, err := os.ReadFile("/proc/self/mountinfo")
@@ -453,7 +452,7 @@ func inTunnel() string {
 		return ""
 	}
 	for l := range strings.SplitSeq(string(m), "\n") {
-		if _, fs, ok := strings.Cut(l, " - "); ok && strings.HasPrefix(fs, "tmpfs wg-netns ") {
+		if _, fs, ok := strings.Cut(l, " - "); ok && strings.HasPrefix(fs, "tmpfs "+tmpName+" ") {
 			h, _ := os.Hostname()
 			return h
 		}
