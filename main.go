@@ -1,94 +1,86 @@
 package main
 
 import (
-	"bufio"
+	"cmp"
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"net/http"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync"
+	"sync/atomic"
 	"time"
-	"unsafe"
+	"unicode/utf8"
 
-	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const ifname, tmpName, envName = "wg0", "wg-netns", "WG_NETNS"
-
-var mac = net.HardwareAddr{2, 0, 0, 0, 0, 1}
-
-type tunFile struct {
-	f   *os.File
-	mtu int
-	ev  chan tun.Event
-	eth bool
+type conf struct {
+	name, path string
+	rel, lat   float64
+	n, miss    int
+	reqs       int
+	since      time.Time
+	until      time.Time
+	busy       bool
+	t          *tunnel
 }
 
-func (t *tunFile) File() *os.File           { return t.f }
-func (t *tunFile) MTU() (int, error)        { return t.mtu, nil }
-func (t *tunFile) Name() (string, error)    { return ifname, nil }
-func (t *tunFile) Events() <-chan tun.Event { return t.ev }
-func (t *tunFile) BatchSize() int           { return 1 }
-func (t *tunFile) Close() error             { close(t.ev); return t.f.Close() }
-
-func (t *tunFile) Read(bufs [][]byte, sizes []int, off int) (int, error) {
-	b, h := bufs[0], 0
-	if t.eth {
-		h = 14
-	}
-	for {
-		n, err := t.f.Read(b[off-h:])
-		if err != nil {
-			return 0, err
-		}
-		if h == 0 || n > h && (b[off-2] == 8 && b[off-1] == 0 || b[off-2] == 0x86 && b[off-1] == 0xdd) {
-			sizes[0] = n - h
-			return 1, nil
-		}
-	}
+type tunnel struct {
+	c      *conf
+	p      *pool
+	dev    *device.Device
+	net    *netstack.Net
+	v4, v6 bool
+	tr     *http.Transport
 }
 
-func (t *tunFile) Write(bufs [][]byte, off int) (int, error) {
-	for i, b := range bufs {
-		p := b[off:]
-		if t.eth {
-			p = b[off-14:]
-			copy(p, mac)
-			copy(p[6:], mac)
-			p[12], p[13] = 8, 0
-			if b[off]>>4 == 6 {
-				p[12], p[13] = 0x86, 0xdd
-			}
-		}
-		if _, err := t.f.Write(p); err != nil {
-			return i, err
-		}
-	}
-	return len(bufs), nil
+type pool struct {
+	mu    sync.Mutex
+	confs []*conf
+	size  int
+	live  atomic.Pointer[[]*tunnel]
+	wake  chan struct{}
+	tick  <-chan time.Time
+	ready chan struct{}
+	once  sync.Once
 }
 
-var quiet bool
+type entry struct {
+	addrs []netip.Addr
+	exp   time.Time
+}
 
-const exitFail = 125
+var (
+	hits  bool
+	cache sync.Map
+)
 
 func fatalf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, format+"\n", a...)
-	os.Exit(exitFail)
+	out.exit(1, fmt.Sprintf(format, a...))
+}
+
+func must(what string, err error) {
+	if err != nil {
+		fatalf("Cannot %s: %s.", what, why(err))
+	}
 }
 
 func why(err error) string {
@@ -112,30 +104,136 @@ func why(err error) string {
 	return err.Error()
 }
 
-func info(c, s string) {
-	if !quiet {
-		say(c, s)
-	}
-}
+const (
+	bold    = "1"
+	dim     = "2"
+	red     = "31"
+	green   = "32"
+	yellow  = "33"
+	magenta = "35"
+	cyan    = "36"
+	white   = "97"
+)
 
 func warn(format string, a ...any) {
-	say("33", "Warning: "+fmt.Sprintf(format, a...))
+	say(yellow, "Warning: "+fmt.Sprintf(format, a...))
 }
 
-func say(c, s string) {
-	pad := ""
-	if ws, err := unix.IoctlGetWinsize(int(os.Stderr.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
-		pad = strings.Repeat(" ", int(ws.Col)) + "\r"
+func say(color, s string) {
+	if out.tty {
+		s = paint(color, s)
 	}
-	fmt.Fprintf(os.Stderr, "%s\x1b[%sm%s\x1b[0m\n", pad, c, s)
+	out.log(s)
 }
 
-func hx(field, b64 string) string {
-	b, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil || len(b) != 32 {
-		fatalf("Invalid %s: expected a 32-byte base64 key.", field)
+func paint(color, s string) string {
+	return "\x1b[" + color + "m" + s + "\x1b[0m"
+}
+
+type term struct {
+	mu    sync.Mutex
+	tty   bool
+	foot  []string
+	shown []string
+	width int
+	dirty chan struct{}
+}
+
+var out = &term{dirty: make(chan struct{}, 1)}
+
+func (t *term) init() {
+	_, err := unix.IoctlGetTermios(int(os.Stderr.Fd()), unix.TCGETS)
+	if t.tty = err == nil && os.Getenv("TERM") != "dumb"; !t.tty {
+		return
 	}
-	return hex.EncodeToString(b)
+	os.Stderr.WriteString("\x1b[?25l")
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, unix.SIGTERM)
+	go func() {
+		<-sig
+		t.exit(130, "")
+	}()
+}
+
+func (t *term) log(line string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.tty {
+		os.Stderr.WriteString(line + "\n")
+		return
+	}
+	t.render(line + "\x1b[K\n")
+	select {
+	case t.dirty <- struct{}{}:
+	default:
+	}
+}
+
+func (t *term) setFoot(foot []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.foot = foot
+	t.render("")
+}
+
+func (t *term) home() string {
+	if len(t.shown) > 1 {
+		return fmt.Sprintf("\r\x1b[%dA", len(t.shown)-1)
+	}
+	return "\r"
+}
+
+func (t *term) render(head string) {
+	w, h := 0, 0
+	if ws, err := unix.IoctlGetWinsize(int(os.Stderr.Fd()), unix.TIOCGWINSZ); err == nil {
+		w, h = int(ws.Col), int(ws.Row)
+	}
+	foot := t.foot[:min(len(t.foot), max(h-2, 0))]
+	if head == "" && w == t.width && slices.Equal(foot, t.shown) {
+		return
+	}
+	var b strings.Builder
+	b.WriteString("\x1b[?2026h" + t.home() + head)
+	for i, l := range foot {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(clip(l, w) + "\x1b[K")
+	}
+	b.WriteString("\x1b[J\x1b[?2026l")
+	os.Stderr.WriteString(b.String())
+	t.shown, t.width = foot, w
+}
+
+func (t *term) exit(code int, msg string) {
+	t.mu.Lock()
+	if t.tty {
+		os.Stderr.WriteString(t.home() + "\x1b[J\x1b[?25h")
+	}
+	if msg != "" {
+		os.Stderr.WriteString(msg + "\n")
+	}
+	os.Exit(code)
+}
+
+func clip(s string, w int) string {
+	n := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			j := strings.IndexByte(s[i:], 'm')
+			if j < 0 {
+				return s[:i]
+			}
+			i += j + 1
+			continue
+		}
+		if n == w-1 {
+			return s[:i] + "\x1b[0m"
+		}
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		i, n = i+sz, n+1
+	}
+	return s
 }
 
 func list(v string) []string {
@@ -148,20 +246,120 @@ func list(v string) []string {
 	return out
 }
 
-func hostname(path string) string {
-	h := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' {
-			return r
+func parse(path string) (addrs, dns []netip.Addr, mtu int, uapi string, peers []string, err error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	mtu = 1280
+	var dev, out, pb strings.Builder
+	sec, pk, nip, ka := "", "", 0, false
+	bad := func(f, v string) { err = fmt.Errorf("invalid %s %q", f, v) }
+	hx := func(f, v string) string {
+		k, e := base64.StdEncoding.DecodeString(v)
+		if e != nil || len(k) != 32 {
+			err = fmt.Errorf("invalid %s: expected a 32-byte base64 key", f)
 		}
-		return '-'
-	}, strings.TrimSuffix(filepath.Base(path), ".conf"))
-	if len(h) > 63 {
-		h = h[:63]
+		return hex.EncodeToString(k)
 	}
-	if h = strings.Trim(h, "-"); h == "" {
-		return tmpName
+	flush := func() {
+		if sec != "peer" || err != nil {
+			return
+		}
+		if pk == "" || nip == 0 {
+			err = fmt.Errorf("peer %d needs a PublicKey and AllowedIPs", len(peers)+1)
+			return
+		}
+		if !ka {
+			pb.WriteString("persistent_keepalive_interval=25\n")
+		}
+		peers = append(peers, pk)
+		fmt.Fprintf(&out, "public_key=%s\n%s", pk, pb.String())
+		pk, nip, ka = "", 0, false
+		pb.Reset()
 	}
-	return h
+	for l := range strings.Lines(string(b)) {
+		line := strings.TrimSpace(strings.SplitN(l, "#", 2)[0])
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			flush()
+			sec = strings.ToLower(strings.Trim(line, "[]"))
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+		switch sec + "." + k {
+		case "interface.privatekey":
+			fmt.Fprintf(&dev, "private_key=%s\n", hx("PrivateKey", v))
+		case "interface.address":
+			for _, s := range list(v) {
+				a, e := netip.ParseAddr(strings.SplitN(s, "/", 2)[0])
+				if e != nil {
+					bad("Address", s)
+				}
+				addrs = append(addrs, a)
+			}
+		case "interface.dns":
+			for _, s := range list(v) {
+				if a, e := netip.ParseAddr(s); e == nil {
+					dns = append(dns, a)
+				}
+			}
+		case "interface.mtu":
+			if mtu, err = strconv.Atoi(v); err != nil {
+				bad("MTU", v)
+			}
+		case "peer.publickey":
+			pk = hx("PublicKey", v)
+		case "peer.presharedkey":
+			fmt.Fprintf(&pb, "preshared_key=%s\n", hx("PresharedKey", v))
+		case "peer.endpoint":
+			ua, e := net.ResolveUDPAddr("udp", v)
+			if e != nil {
+				err = fmt.Errorf("cannot resolve Endpoint %q: %s", v, why(e))
+				break
+			}
+			ap := ua.AddrPort()
+			fmt.Fprintf(&pb, "endpoint=%s\n", netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+		case "peer.allowedips":
+			for _, s := range list(v) {
+				p, e := netip.ParsePrefix(s)
+				if e != nil {
+					bad("AllowedIPs", s)
+				}
+				fmt.Fprintf(&pb, "allowed_ip=%s\n", p.Masked())
+				nip++
+			}
+		case "peer.persistentkeepalive":
+			if ka = true; v != "off" {
+				n, e := strconv.ParseUint(v, 10, 16)
+				if e != nil {
+					bad("PersistentKeepalive", v)
+				}
+				fmt.Fprintf(&pb, "persistent_keepalive_interval=%d\n", n)
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+	flush()
+	switch {
+	case err != nil:
+	case len(addrs) == 0:
+		err = errors.New("no Address in [Interface]")
+	case len(peers) == 0:
+		err = errors.New("no [Peer] section")
+	}
+	if len(dns) == 0 {
+		dns = []netip.Addr{netip.AddrFrom4([4]byte{1, 1, 1, 1})}
+	}
+	return addrs, dns, mtu, dev.String() + out.String(), peers, err
 }
 
 func wait(dev *device.Device, peers []string, d time.Duration) error {
@@ -186,414 +384,552 @@ func wait(dev *device.Device, peers []string, d time.Duration) error {
 	return fmt.Errorf("no response within %s", d)
 }
 
-func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, routes []string) {
-	f, err := os.Open(path)
-	must("read "+path, err)
-	defer f.Close()
-	mtu = 1420
-	var dev, out, pb strings.Builder
-	sec, pk, nip := "", "", 0
-	flush := func() {
-		if sec != "peer" {
+func connect(p *pool, c *conf) (*tunnel, error) {
+	addrs, dns, mtu, uapi, peers, err := parse(c.path)
+	if err != nil {
+		return nil, err
+	}
+	td, tn, err := netstack.CreateNetTUN(addrs, dns, mtu)
+	if err != nil {
+		return nil, err
+	}
+	dev := device.NewDevice(td, conn.NewDefaultBind(), &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf})
+	err = dev.IpcSet(uapi)
+	if err == nil {
+		err = dev.Up()
+	}
+	if err == nil {
+		err = wait(dev, peers, 5*time.Second)
+	}
+	if err != nil {
+		dev.Close()
+		return nil, err
+	}
+	t := &tunnel{c: c, p: p, dev: dev, net: tn}
+	for _, a := range addrs {
+		t.v4, t.v6 = t.v4 || a.Is4(), t.v6 || a.Is6()
+	}
+	t.tr = &http.Transport{
+		DialContext:         t.dial,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+		TLSClientConfig:     &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(256)},
+	}
+	return t, nil
+}
+
+func (t *tunnel) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{a}, nil
+	}
+	if e, ok := cache.Load(host); ok && time.Now().Before(e.(entry).exp) {
+		return e.(entry).addrs, nil
+	}
+	ss, err := t.net.LookupContextHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var as []netip.Addr
+	for _, s := range ss {
+		if a, err := netip.ParseAddr(s); err == nil {
+			as = append(as, a)
+		}
+	}
+	slices.SortStableFunc(as, func(a, b netip.Addr) int { return a.BitLen() - b.BitLen() })
+	cache.Store(host, entry{as, time.Now().Add(5 * time.Minute)})
+	return as, nil
+}
+
+func (t *tunnel) dial(ctx context.Context, _, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	as, err := t.resolve(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	err = fmt.Errorf("no usable address for %s", host)
+	for _, a := range as {
+		if a.Is4() && !t.v4 || a.Is6() && !t.v6 {
+			continue
+		}
+		dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		c, e := t.net.DialContextTCPAddrPort(dctx, netip.AddrPortFrom(a, uint16(p)))
+		cancel()
+		if e == nil {
+			return c, nil
+		}
+		err = e
+	}
+	cache.Delete(host)
+	return nil, err
+}
+
+func (c *conf) event(ok bool, w float64) {
+	b := 0.0
+	if ok {
+		b = 1
+	}
+	c.rel += w * (b - c.rel)
+}
+
+func (c *conf) score(avg float64) float64 {
+	if c.lat == 0 || avg == 0 {
+		return c.rel
+	}
+	return c.rel * min(2, max(0.25, avg/c.lat))
+}
+
+func (c *conf) cooldown() {
+	c.until = time.Now().Add(time.Duration(float64(30*time.Second) / max(c.rel, 0.05)))
+}
+
+func (c *conf) free(now time.Time) bool {
+	return c.t == nil && !c.busy && now.After(c.until)
+}
+
+func (c *conf) state(now time.Time) (string, string) {
+	switch {
+	case c.t != nil && c.miss > 0:
+		return "paused", yellow
+	case c.t != nil:
+		return "up " + now.Sub(c.since).Truncate(time.Second).String(), green
+	case c.busy:
+		return "connecting", cyan
+	case now.Before(c.until):
+		return "cooldown " + c.until.Sub(now).Round(time.Second).String(), dim
+	}
+	return "idle", dim
+}
+
+func (p *pool) watch(t *tunnel) {
+	var de *net.DNSError
+	for range time.Tick(5 * time.Second) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		start := time.Now()
+		_, err := t.net.LookupContextHost(ctx, "example.com")
+		ok := err == nil || errors.As(err, &de) && !de.IsTimeout && ctx.Err() == nil
+		cancel()
+		if !p.probed(t, time.Since(start), ok) {
 			return
 		}
-		n := len(peers) + 1
-		if pk == "" {
-			fatalf("No PublicKey for peer %d in %s.", n, path)
-		}
-		if nip == 0 {
-			fatalf("No AllowedIPs for peer %d in %s.", n, path)
-		}
-		peers = append(peers, pk)
-		fmt.Fprintf(&out, "public_key=%s\n%s", pk, pb.String())
-		pk, nip = "", 0
-		pb.Reset()
 	}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(strings.SplitN(sc.Text(), "#", 2)[0])
-		if line == "" {
-			continue
+}
+
+func (p *pool) probed(t *tunnel, d time.Duration, ok bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := t.c
+	if c.t != t {
+		return false
+	}
+	c.n++
+	if !ok {
+		c.event(false, 0.25)
+		if c.miss++; c.miss >= 2 {
+			p.drop(c, "no response to 2 health probes")
+			return false
 		}
-		if strings.HasPrefix(line, "[") {
-			flush()
-			sec = strings.ToLower(strings.Trim(line, "[]"))
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
-		switch sec + "." + k {
-		case "interface.privatekey":
-			fmt.Fprintf(&dev, "private_key=%s\n", hx("PrivateKey", v))
-		case "interface.address":
-			for _, s := range list(v) {
-				a, err := netip.ParseAddr(strings.SplitN(s, "/", 2)[0])
-				if err != nil {
-					fatalf("Invalid Address %q.", s)
-				}
-				addrs = append(addrs, netip.PrefixFrom(a, a.BitLen()).String())
-			}
-		case "interface.dns":
-			for _, s := range list(v) {
-				if a, err := netip.ParseAddr(s); err == nil {
-					dns = append(dns, a.String())
-				}
-			}
-		case "interface.mtu":
-			if mtu, err = strconv.Atoi(v); err != nil {
-				fatalf("Invalid MTU %q.", v)
-			}
-		case "peer.publickey":
-			pk = hx("PublicKey", v)
-		case "peer.presharedkey":
-			fmt.Fprintf(&pb, "preshared_key=%s\n", hx("PresharedKey", v))
-		case "peer.endpoint":
-			ua, err := net.ResolveUDPAddr("udp", v)
-			if err != nil {
-				fatalf("Cannot resolve Endpoint %q: %s.", v, why(err))
-			}
-			ap := ua.AddrPort()
-			fmt.Fprintf(&pb, "endpoint=%s\n", netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
-		case "peer.allowedips":
-			for _, s := range list(v) {
-				p, err := netip.ParsePrefix(s)
-				if err != nil {
-					fatalf("Invalid AllowedIPs %q.", s)
-				}
-				fmt.Fprintf(&pb, "allowed_ip=%s\n", p.Masked())
-				nip++
-				if r := p.Masked().String(); !slices.Contains(routes, r) {
-					routes = append(routes, r)
-				}
-			}
-		case "peer.persistentkeepalive":
-			if v == "off" {
-				break
-			}
-			n, err := strconv.ParseUint(v, 10, 16)
-			if err != nil {
-				fatalf("Invalid PersistentKeepalive %q.", v)
-			}
-			fmt.Fprintf(&pb, "persistent_keepalive_interval=%d\n", n)
+		p.publish()
+		warn("Paused %s: health probe timed out.", c.name)
+		return true
+	}
+	c.event(true, 0.1)
+	ms := float64(d.Microseconds()) / 1000
+	if c.lat == 0 {
+		c.lat = ms
+	}
+	c.lat += 0.2 * (ms - c.lat)
+	if c.miss > 0 {
+		c.miss = 0
+		p.publish()
+		say(green, "Resumed "+c.name+".")
+	}
+	return true
+}
+
+func (p *pool) served(c *conf, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ok {
+		c.event(true, 0.02)
+		c.reqs++
+	} else {
+		c.event(false, 0.25)
+	}
+}
+
+func (p *pool) avg() float64 {
+	s, n := 0.0, 0
+	for _, c := range p.confs {
+		if c.t != nil && c.lat > 0 {
+			s, n = s+c.lat, n+1
 		}
 	}
-	must("read "+path, sc.Err())
-	flush()
-	if len(addrs) == 0 {
-		fatalf("No Address in the [Interface] section of %s.", path)
+	return s / float64(max(n, 1))
+}
+
+func (p *pool) pick() *conf {
+	avg, now, sum := p.avg(), time.Now(), 0.0
+	var cs []*conf
+	for _, c := range p.confs {
+		if c.free(now) {
+			cs, sum = append(cs, c), sum+c.score(avg)
+		}
 	}
-	if len(peers) == 0 {
-		fatalf("No [Peer] section in %s.", path)
+	x := rand.Float64() * sum
+	for i, c := range cs {
+		if x -= c.score(avg); x < 0 || i == len(cs)-1 {
+			return c
+		}
 	}
-	if len(dns) == 0 {
-		dns = []string{"1.1.1.1"}
+	return nil
+}
+
+func (p *pool) publish() {
+	var ts []*tunnel
+	for _, c := range p.confs {
+		if c.t != nil && c.miss == 0 {
+			ts = append(ts, c.t)
+		}
 	}
-	routes = slices.DeleteFunc(routes, func(r string) bool {
-		is4 := netip.MustParsePrefix(r).Addr().Is4()
-		return !slices.ContainsFunc(addrs, func(a string) bool { return netip.MustParsePrefix(a).Addr().Is4() == is4 })
+	p.live.Store(&ts)
+}
+
+func (p *pool) poke() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *pool) drop(c *conf, reason string) {
+	t := c.t
+	c.t, c.miss = nil, 0
+	c.cooldown()
+	p.publish()
+	warn("Dropped %s: %s.", c.name, reason)
+	go func() {
+		t.tr.CloseIdleConnections()
+		t.dev.Close()
+	}()
+}
+
+func (p *pool) start(c *conf) {
+	<-p.tick
+	say(cyan, "Connecting to "+c.name+"...")
+	begin := time.Now()
+	t, err := connect(p, c)
+	p.mu.Lock()
+	c.busy = false
+	c.event(err == nil, 0.3)
+	if err != nil {
+		c.cooldown()
+		warn("Cannot connect to %s: %s.", c.name, why(err))
+	} else {
+		c.t, c.n, c.reqs, c.since = t, 0, 0, time.Now()
+		p.publish()
+		go p.watch(t)
+		say(green, fmt.Sprintf("Connected to %s in %s.", c.name, time.Since(begin).Round(time.Millisecond)))
+	}
+	p.mu.Unlock()
+	p.poke()
+}
+
+func (p *pool) check() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	avg, now, best := p.avg(), time.Now(), 0.0
+	var worst *conf
+	for _, c := range p.confs {
+		switch {
+		case c.free(now):
+			best = max(best, c.score(avg))
+		case c.t != nil && c.rel < 0.25:
+			p.drop(c, fmt.Sprintf("reliability %.2f is below 0.25", c.rel))
+		case c.t != nil && c.n >= 10 && (worst == nil || c.score(avg) < worst.score(avg)):
+			worst = c
+		}
+	}
+	if worst != nil && worst.score(avg) < 0.5 && best > worst.score(avg) {
+		p.drop(worst, fmt.Sprintf("score %.2f is below 0.50", worst.score(avg)))
+	}
+}
+
+func (p *pool) fill() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, c := range p.confs {
+		if c.t != nil || c.busy {
+			n++
+		}
+	}
+	for ; n < p.size; n++ {
+		c := p.pick()
+		if c == nil {
+			break
+		}
+		c.busy = true
+		go p.start(c)
+	}
+	if !slices.ContainsFunc(p.confs, func(c *conf) bool { return c.busy }) {
+		p.once.Do(func() { close(p.ready) })
+	}
+}
+
+func (p *pool) run() {
+	tk := time.NewTicker(2 * time.Second)
+	for {
+		p.check()
+		p.fill()
+		select {
+		case <-tk.C:
+		case <-p.wake:
+		}
+	}
+}
+
+func (p *pool) RoundTrip(r *http.Request) (*http.Response, error) {
+	ts := *p.live.Load()
+	if len(ts) == 0 {
+		return nil, errors.New("no tunnels are up")
+	}
+	tries := 1
+	if r.Body == nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		tries = min(3, len(ts))
+	}
+	start := time.Now()
+	var t *tunnel
+	var res *http.Response
+	var err error
+	for _, i := range rand.Perm(len(ts))[:tries] {
+		t = ts[i]
+		t0 := time.Now()
+		if res, err = t.tr.RoundTrip(r); err == nil || r.Context().Err() != nil {
+			break
+		}
+		p.served(t.c, false)
+		if hits {
+			say(red, fmt.Sprintf("%s %s %s via %s failed after %s: %s", start.Format("15:04:05"), r.Method, r.URL, t.c.name, time.Since(t0).Round(time.Millisecond), why(err)))
+		}
+	}
+	if err == nil {
+		res.Header.Set("X-Exit", t.c.name)
+		p.served(t.c, true)
+	}
+	if hits {
+		color, s := red, ""
+		switch {
+		case err != nil:
+			s = why(err)
+		case res.StatusCode < 400:
+			color, s = white, res.Status
+		default:
+			color, s = yellow, res.Status
+		}
+		say(color, fmt.Sprintf("%s %s %s via %s: %s (%s)", start.Format("15:04:05"), r.Method, r.URL, t.c.name, s, time.Since(start).Round(time.Millisecond)))
+	}
+	return res, err
+}
+
+type cell struct{ text, color string }
+
+func shade(v, bad, good float64) string {
+	f := min(1, max(0, (v-bad)/(good-bad)))
+	r, g := 230.0, 200.0
+	if f < 0.5 {
+		g = 60 + 280*f
+	} else {
+		r = 230 - 300*(f-0.5)
+	}
+	return fmt.Sprintf("38;2;%d;%d;60", int(r), int(g))
+}
+
+func rank(c *conf) int {
+	switch {
+	case c.t != nil:
+		return 0
+	case c.busy:
+		return 1
+	}
+	return 2
+}
+
+func (p *pool) table(active bool) [][]cell {
+	avg, now := p.avg(), time.Now()
+	cs := slices.Clone(p.confs)
+	if active {
+		cs = slices.DeleteFunc(cs, func(c *conf) bool { return rank(c) == 2 })
+	}
+	slices.SortStableFunc(cs, func(a, b *conf) int {
+		if r := cmp.Compare(rank(a), rank(b)); r != 0 {
+			return r
+		}
+		if a.t != nil {
+			return a.since.Compare(b.since)
+		}
+		return cmp.Compare(b.score(avg), a.score(avg))
 	})
-	for _, d := range dns {
-		a := netip.MustParseAddr(d)
-		if !slices.ContainsFunc(routes, func(r string) bool { return netip.MustParsePrefix(r).Contains(a) }) {
-			warn("DNS server %s is not routed through the tunnel (check AllowedIPs and Address), so DNS lookups will fail.", d)
+	rows := [][]cell{{{"NAME", dim}, {"STATE", dim}, {"SCORE", dim}, {"RELIABILITY", dim}, {"LATENCY", dim}, {"PROBES", dim}, {"REQUESTS", dim}}}
+	for _, c := range cs {
+		st, color := c.state(now)
+		lat := cell{"-", dim}
+		if c.lat > 0 {
+			lat = cell{fmt.Sprintf("%.0fms", c.lat), shade(c.lat, 400, 50)}
+		}
+		rows = append(rows, []cell{
+			{c.name, color},
+			{st, color},
+			{fmt.Sprintf("%.2f", c.score(avg)), shade(c.score(avg), 0.25, 1.5)},
+			{fmt.Sprintf("%.2f", c.rel), shade(c.rel, 0.25, 1)},
+			lat,
+			{strconv.Itoa(c.n), ""},
+			{strconv.Itoa(c.reqs), ""},
+		})
+	}
+	return rows
+}
+
+func layout(rows [][]cell, color bool) []string {
+	var w []int
+	for _, r := range rows {
+		for i, c := range r {
+			if i == len(w) {
+				w = append(w, 0)
+			}
+			w[i] = max(w[i], utf8.RuneCountInString(c.text))
 		}
 	}
-	return addrs, dns, mtu, dev.String() + out.String(), peers, routes
-}
-
-func must(what string, err error) {
-	if err != nil {
-		fatalf("Cannot %s: %s.", what, why(err))
-	}
-}
-
-func try(what string, err error) {
-	if err != nil {
-		warn("Cannot %s: %s.", what, why(err))
-	}
-}
-
-func bind(target, data string) error {
-	if err := unix.Mount(tmpName, "/tmp", "tmpfs", 0, "mode=0755"); err != nil {
-		return err
-	}
-	defer unix.Unmount("/tmp", unix.MNT_DETACH)
-	f := filepath.Join("/tmp", filepath.Base(target))
-	if err := os.WriteFile(f, []byte(data), 0o644); err != nil {
-		return err
-	}
-	if err := os.Chmod(f, 0o644); err != nil {
-		return err
-	}
-	return unix.Mount(f, target, "", unix.MS_BIND, "")
-}
-
-func tunfd() (int, error) {
-	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, err
-	}
-	ifr, _ := unix.NewIfreq(ifname)
-	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
-	if err = unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
-		unix.Close(fd)
-		return -1, err
-	}
-	return fd, nil
-}
-
-func vethfd(mtu int) (int, error) {
-	p := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: ifname + "p"}}
-	v := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: ifname, HardwareAddr: mac}, PeerName: p.Name, PeerMTU: uint32(mtu)}
-	err := netlink.LinkAdd(v)
-	if err == nil {
-		err = netlink.LinkSetARPOff(v)
-	}
-	if err == nil {
-		err = netlink.LinkSetUp(p)
-	}
-	if err != nil {
-		return -1, err
-	}
-	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return -1, err
-	}
-	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err == nil {
-		err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: unix.ETH_P_ALL << 8, Ifindex: p.Index})
-	}
-	if err == nil {
-		ev := [2]uint32{0x17, 0}
-		ifr := struct {
-			name [unix.IFNAMSIZ]byte
-			data unsafe.Pointer
-			_    [16]byte
-		}{data: unsafe.Pointer(&ev)}
-		copy(ifr.name[:], ifname)
-		if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&ifr))); e != 0 {
-			err = e
-		}
-	}
-	if err != nil {
-		unix.Close(fd)
-		return -1, err
-	}
-	return fd, nil
-}
-
-func child(mtu int, addrs, dns []string, host string, routes []string, run string) {
-	try("make mounts private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
-	try("replace /etc/resolv.conf", bind("/etc/resolv.conf", "nameserver "+strings.Join(dns, "\nnameserver ")+"\n"))
-	if ns, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
-		ls := strings.Split(string(ns), "\n")
-		for i, l := range ls {
-			if strings.HasPrefix(l, "hosts:") {
-				ls[i] = "hosts: files dns"
+	lines := make([]string, len(rows))
+	for i, r := range rows {
+		var b strings.Builder
+		for j, c := range r {
+			if color && c.color != "" {
+				b.WriteString(paint(c.color, c.text))
+			} else {
+				b.WriteString(c.text)
+			}
+			if j < len(r)-1 {
+				b.WriteString(strings.Repeat(" ", w[j]-utf8.RuneCountInString(c.text)+2))
 			}
 		}
-		if s := strings.Join(ls, "\n"); s != string(ns) {
-			try("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", s))
-		}
+		lines[i] = b.String()
 	}
-	must("set the hostname", unix.Sethostname([]byte(host)))
-	fd, err := tunfd()
-	if err != nil {
-		fd, err = vethfd(mtu)
-	}
-	must("create "+ifname, err)
-	lo, err := netlink.LinkByName("lo")
-	must("find the loopback interface", err)
-	must("bring up the loopback interface", netlink.LinkSetUp(lo))
-	l, err := netlink.LinkByName(ifname)
-	must("find "+ifname, err)
-	must("set the MTU of "+ifname, netlink.LinkSetMTU(l, mtu))
-	must("bring up "+ifname, netlink.LinkSetUp(l))
-	for _, a := range addrs {
-		na, err := netlink.ParseAddr(a)
-		must("parse address "+a, err)
-		na.Flags = unix.IFA_F_NODAD
-		must("add address "+a, netlink.AddrAdd(l, na))
-	}
-	for _, r := range routes {
-		_, dst, err := net.ParseCIDR(r)
-		must("parse route "+r, err)
-		must("add a route to "+r, netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Scope: netlink.SCOPE_LINK, Dst: dst}))
-	}
-	gid := strconv.Itoa(os.Getgid())
-	os.WriteFile("/proc/sys/net/ipv4/ping_group_range", []byte(gid+" "+gid), 0)
-	must("drop privileges", unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0))
-	must("hand "+ifname+" to WireGuard", unix.Sendmsg(3, []byte{0}, unix.UnixRights(fd), nil, 0))
-	unix.Close(fd)
-	if n, _ := unix.Read(3, make([]byte, 1)); n != 1 {
-		os.Exit(exitFail)
-	}
-	unix.Close(3)
-	sh := os.Getenv("SHELL")
-	if sh == "" || unix.Access(sh, unix.X_OK) != nil {
-		sh = "/bin/sh"
-	}
-	argv := []string{sh}
-	if run != "" {
-		argv = append(argv, "-c", run)
-	}
-	os.Setenv(envName, host)
-	must("run "+sh, syscall.Exec(sh, argv, os.Environ()))
+	return lines
 }
 
-func inTunnel() string {
-	if t := os.Getenv(envName); t != "" {
-		return t
+func (p *pool) status(w http.ResponseWriter) {
+	p.mu.Lock()
+	rows := p.table(false)
+	p.mu.Unlock()
+	fmt.Fprintln(w, strings.Join(layout(rows, false), "\n"))
+}
+
+func (p *pool) summary() []string {
+	p.mu.Lock()
+	rows := p.table(true)
+	up, avg := len(*p.live.Load()), p.avg()
+	p.mu.Unlock()
+	lat := "-"
+	if avg > 0 {
+		lat = fmt.Sprintf("%.0fms", avg)
 	}
-	m, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return ""
+	foot := []string{paint(bold, fmt.Sprintf("── %d/%d tunnels up · avg latency %s ──", up, p.size, lat))}
+	for _, l := range layout(rows, true) {
+		foot = append(foot, "  "+l)
 	}
-	for l := range strings.SplitSeq(string(m), "\n") {
-		if _, fs, ok := strings.Cut(l, " - "); ok && strings.HasPrefix(fs, "tmpfs "+tmpName+" ") {
-			h, _ := os.Hostname()
-			return h
+	return foot
+}
+
+func (p *pool) ui() {
+	tk := time.NewTicker(time.Second)
+	for {
+		out.setFoot(p.summary())
+		select {
+		case <-tk.C:
+		case <-out.dirty:
 		}
 	}
-	return ""
+}
+
+func handler(p *pool) http.Handler {
+	rp := &httputil.ReverseProxy{
+		Transport:     p,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.Host = ""
+			pr.Out.Header.Del("Dest")
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, why(err), http.StatusBadGateway)
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		d := r.Header.Get("Dest")
+		if d == "" {
+			p.status(w)
+			return
+		}
+		u, err := url.Parse(d)
+		if err != nil || u.Host == "" || u.Scheme != "http" && u.Scheme != "https" {
+			http.Error(w, "Dest must be a full http:// or https:// URL", http.StatusBadRequest)
+			return
+		}
+		r.URL = u
+		rp.ServeHTTP(w, r)
+	})
 }
 
 func main() {
-	if _, err := unix.GetsockoptInt(3, unix.SOL_SOCKET, unix.SO_TYPE); err == nil && len(os.Args) == 8 && os.Args[1] == "__ns" {
-		mtu, _ := strconv.Atoi(os.Args[2])
-		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], list(os.Args[6]), os.Args[7])
+	n := flag.Int("n", 0, "maximum number of concurrent VPN sessions (0 for all)")
+	port := flag.Int("p", 1090, "port to listen on")
+	flag.BoolVar(&hits, "l", false, "log every request")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: %s [-n max] [-p port] [-l] <dir>\n", os.Args[0])
+		flag.PrintDefaults()
 	}
-	usage := fmt.Sprintf("Usage: %s [-s] <wg.conf|dir> [-c command]", os.Args[0])
-	var args []string
-	run := ""
-	for i := 1; i < len(os.Args); i++ {
-		switch a := os.Args[i]; {
-		case a == "-s":
-			quiet = true
-		case a == "-c":
-			rest := slices.Clone(os.Args[i+1:])
-			if len(rest) > 1 {
-				for j, r := range rest {
-					rest[j] = "'" + strings.ReplaceAll(r, "'", `'\''`) + "'"
-				}
-			}
-			if run = strings.Join(rest, " "); strings.TrimSpace(run) == "" {
-				fatalf("-c needs a command.\n%s", usage)
-			}
-			i = len(os.Args)
-		case len(a) > 1 && a[0] == '-':
-			fatalf("Unknown option %s.\n%s", a, usage)
-		default:
-			args = append(args, a)
+	flag.Parse()
+	if flag.NArg() != 1 {
+		flag.Usage()
+		os.Exit(1)
+	}
+	out.init()
+	dir := flag.Arg(0)
+	es, err := os.ReadDir(dir)
+	must("read "+dir, err)
+	p := &pool{wake: make(chan struct{}, 1), tick: time.Tick(100 * time.Millisecond), ready: make(chan struct{})}
+	for _, e := range es {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
+			p.confs = append(p.confs, &conf{name: strings.TrimSuffix(e.Name(), ".conf"), path: filepath.Join(dir, e.Name()), rel: 1})
 		}
 	}
-	if t := inTunnel(); t != "" {
-		s := ", this one will be nested inside it"
-		if len(args) != 1 {
-			s = ""
-		}
-		warn("Already inside tunnel %s%s.", t, s)
+	if len(p.confs) == 0 {
+		fatalf("No .conf files in %s.", dir)
 	}
-	if len(args) != 1 {
-		fatalf("%s", usage)
+	if p.size = len(p.confs); *n > 0 {
+		p.size = min(*n, p.size)
 	}
-	path := args[0]
-	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
-		es, err := os.ReadDir(path)
-		must("read "+path, err)
-		var cs []string
-		for _, e := range es {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
-				cs = append(cs, filepath.Join(path, e.Name()))
-			}
-		}
-		if len(cs) == 0 {
-			fatalf("No .conf files in %s.", path)
-		}
-		path = cs[rand.IntN(len(cs))]
-		info("36", "Using "+path+".")
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
+	ln, err := net.Listen("tcp", addr)
+	must("listen on "+addr, err)
+	p.live.Store(&[]*tunnel{})
+	go p.run()
+	if out.tty {
+		go p.ui()
 	}
-	addrs, dns, mtu, uapi, peers, routes := parse(path)
-	host := hostname(path)
-	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	must("create a socket pair", err)
-	cf := os.NewFile(uintptr(sp[1]), "sock")
-	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), host, strings.Join(routes, ","), run)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdin, os.Stdout, os.Stderr, []*os.File{cf}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
-		AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_NET_RAW},
-		Pdeathsig:   syscall.SIGKILL,
+	<-p.ready
+	up := len(*p.live.Load())
+	if up == 0 {
+		fatalf("No tunnels came up.")
 	}
-	runtime.LockOSThread()
-	if err := cmd.Start(); err != nil {
-		if errors.Is(err, syscall.EPERM) {
-			fatalf("Cannot create the namespace: %s. Unprivileged user namespaces may be disabled on this system.", why(err))
-		}
-		fatalf("Cannot create the namespace: %s.", why(err))
-	}
-	cf.Close()
-	var dev *device.Device
-	fail := func(format string, a ...any) {
-		if dev != nil {
-			dev.Close()
-		}
-		cmd.Process.Kill()
-		cmd.Wait()
-		fatalf(format, a...)
-	}
-	oob := make([]byte, unix.CmsgSpace(4))
-	_, oobn, _, _, err := unix.Recvmsg(sp[0], make([]byte, 1), oob, 0)
-	if err != nil {
-		fail("Namespace setup failed: %s.", why(err))
-	}
-	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
-	var fds []int
-	if err == nil && len(msgs) > 0 {
-		fds, err = unix.ParseUnixRights(&msgs[0])
-	}
-	if err != nil || len(fds) == 0 {
-		fail("Namespace setup failed: %s was not received.", ifname)
-	}
-	_, serr := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_TYPE)
-	unix.SetNonblock(fds[0], true)
-	logger := &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf}
-	dev = device.NewDevice(&tunFile{os.NewFile(uintptr(fds[0]), "tun"), mtu, make(chan tun.Event), serr == nil}, conn.NewDefaultBind(), logger)
-	if err := dev.IpcSet(uapi); err != nil {
-		fail("Cannot configure WireGuard: %s.", why(err))
-	}
-	if err := dev.Up(); err != nil {
-		fail("Cannot start WireGuard: %s.", why(err))
-	}
-	info("34", "Connecting...")
-	if err := wait(dev, peers, 5*time.Second); err != nil {
-		fail("Handshake failed: %s.", why(err))
-	}
-	info("32", "Success! Tunnel up.")
-	signal.Ignore(os.Interrupt, syscall.SIGQUIT)
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		for s := range sigs {
-			cmd.Process.Signal(s)
-		}
-	}()
-	if _, err := unix.Write(sp[0], []byte{1}); err != nil {
-		fail("Cannot start the shell: %s.", why(err))
-	}
-	cmd.Wait()
-	dev.Close()
-	info("91", "Tunnel "+host+" closed.")
-	os.Exit(exitCode(cmd.ProcessState))
-}
-
-func exitCode(ps *os.ProcessState) int {
-	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-		return 128 + int(ws.Signal())
-	}
-	return ps.ExitCode()
+	say(magenta, fmt.Sprintf("Listening on http://%s with %d/%d tunnels up.", addr, up, p.size))
+	must("serve", http.Serve(ln, handler(p)))
 }
