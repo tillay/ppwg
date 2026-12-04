@@ -30,52 +30,71 @@ import (
 
 const ifname, tmpName, envName = "wg0", "wg-netns", "WG_NETNS"
 
+// file descriptor of the socket the child uses to talk to the parent
+const parentSocketFD = 3
+
+// fake mac address used on both ends of the veth pair
 var mac = net.HardwareAddr{2, 0, 0, 0, 0, 1}
 
+const (
+	ethHeaderLen         = 14
+	ethTypeOffset        = 12
+	ethtoolSetTxChecksum = 0x17
+)
+
+var ethTypeIPv4, ethTypeIPv6 = [2]byte{0x08, 0x00}, [2]byte{0x86, 0xdd}
+
+// a network device wireguard can read and write ip packets on, backed by either a tun device or a veth raw socket
 type tunFile struct {
-	f   *os.File
-	mtu int
-	ev  chan tun.Event
-	eth bool
+	file     *os.File
+	mtu      int
+	events   chan tun.Event
+	ethernet bool // set when backed by veth, whose packets carry an ethernet header
 }
 
-func (t *tunFile) File() *os.File           { return t.f }
+// required by wireguard's tun.Device interface
+func (t *tunFile) File() *os.File           { return t.file }
 func (t *tunFile) MTU() (int, error)        { return t.mtu, nil }
 func (t *tunFile) Name() (string, error)    { return ifname, nil }
-func (t *tunFile) Events() <-chan tun.Event { return t.ev }
+func (t *tunFile) Events() <-chan tun.Event { return t.events }
 func (t *tunFile) BatchSize() int           { return 1 }
-func (t *tunFile) Close() error             { close(t.ev); return t.f.Close() }
+func (t *tunFile) Close() error             { close(t.events); return t.file.Close() }
 
-func (t *tunFile) Read(bufs [][]byte, sizes []int, off int) (int, error) {
-	b, h := bufs[0], 0
-	if t.eth {
-		h = 14
+// reads one ip packet, dropping the ethernet header and any non-ip frames on veth
+func (t *tunFile) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	buf, headerLen := bufs[0], 0
+	if t.ethernet {
+		headerLen = ethHeaderLen
 	}
 	for {
-		n, err := t.f.Read(b[off-h:])
+		// the ethernet header lands in the space wireguard reserves before each packet
+		n, err := t.file.Read(buf[offset-headerLen:])
 		if err != nil {
 			return 0, err
 		}
-		if h == 0 || n > h && (b[off-2] == 8 && b[off-1] == 0 || b[off-2] == 0x86 && b[off-1] == 0xdd) {
-			sizes[0] = n - h
+		ethType := [2]byte{buf[offset-2], buf[offset-1]}
+		if headerLen == 0 || n > headerLen && (ethType == ethTypeIPv4 || ethType == ethTypeIPv6) {
+			sizes[0] = n - headerLen
 			return 1, nil
 		}
 	}
 }
 
-func (t *tunFile) Write(bufs [][]byte, off int) (int, error) {
-	for i, b := range bufs {
-		p := b[off:]
-		if t.eth {
-			p = b[off-14:]
-			copy(p, mac)
-			copy(p[6:], mac)
-			p[12], p[13] = 8, 0
-			if b[off]>>4 == 6 {
-				p[12], p[13] = 0x86, 0xdd
+// writes ip packets, adding an ethernet header first on veth
+func (t *tunFile) Write(bufs [][]byte, offset int) (int, error) {
+	for i, buf := range bufs {
+		packet := buf[offset:]
+		if t.ethernet {
+			packet = buf[offset-ethHeaderLen:]
+			copy(packet, mac)
+			copy(packet[6:], mac)
+			ethType := ethTypeIPv4
+			if buf[offset]>>4 == 6 { // ip version field
+				ethType = ethTypeIPv6
 			}
+			copy(packet[ethTypeOffset:], ethType[:])
 		}
-		if _, err := t.f.Write(p); err != nil {
+		if _, err := t.file.Write(packet); err != nil {
 			return i, err
 		}
 	}
@@ -91,30 +110,31 @@ func fatalf(format string, a ...any) {
 	os.Exit(exitFail)
 }
 
+// returns the most specific reason behind an error, without the wrapping context
 func why(err error) string {
-	var pe *os.PathError
-	var se *os.SyscallError
-	var de *net.DNSError
-	var ae *net.AddrError
-	var ie *device.IPCError
+	var pathErr *os.PathError
+	var syscallErr *os.SyscallError
+	var dnsErr *net.DNSError
+	var addrErr *net.AddrError
+	var ipcErr *device.IPCError
 	switch {
-	case errors.As(err, &ie) && ie.Unwrap() != nil:
-		return why(ie.Unwrap())
-	case errors.As(err, &pe):
-		return pe.Err.Error()
-	case errors.As(err, &se):
-		return se.Err.Error()
-	case errors.As(err, &de):
-		return de.Err
-	case errors.As(err, &ae):
-		return ae.Err
+	case errors.As(err, &ipcErr) && ipcErr.Unwrap() != nil:
+		return why(ipcErr.Unwrap())
+	case errors.As(err, &pathErr):
+		return pathErr.Err.Error()
+	case errors.As(err, &syscallErr):
+		return syscallErr.Err.Error()
+	case errors.As(err, &dnsErr):
+		return dnsErr.Err
+	case errors.As(err, &addrErr):
+		return addrErr.Err
 	}
 	return err.Error()
 }
 
-func info(c, s string) {
+func info(color, s string) {
 	if !quiet {
-		say(c, s)
+		say(color, s)
 	}
 }
 
@@ -122,23 +142,25 @@ func warn(format string, a ...any) {
 	say("33", "Warning: "+fmt.Sprintf(format, a...))
 }
 
-func say(c, s string) {
+// prints a colored message on a clean line
+func say(color, s string) {
 	pad := ""
-	if ws, err := unix.IoctlGetWinsize(int(os.Stderr.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
-		pad = strings.Repeat(" ", int(ws.Col)) + "\r"
+	if winsize, err := unix.IoctlGetWinsize(int(os.Stderr.Fd()), unix.TIOCGWINSZ); err == nil && winsize.Col > 0 {
+		pad = strings.Repeat(" ", int(winsize.Col)) + "\r"
 	}
-	fmt.Fprintf(os.Stderr, "%s\x1b[%sm%s\x1b[0m\n", pad, c, s)
+	fmt.Fprintf(os.Stderr, "%s\x1b[%sm%s\x1b[0m\n", pad, color, s)
 }
 
-func hx(field, b64 string) string {
-	b, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil || len(b) != 32 {
+// converts a base64 wireguard key to the hex form wireguard's config interface expects
+func keyToHex(field, b64 string) string {
+	key, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(key) != 32 {
 		fatalf("Invalid %s: expected a 32-byte base64 key.", field)
 	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(key)
 }
 
-func list(v string) []string {
+func splitList(v string) []string {
 	var out []string
 	for s := range strings.SplitSeq(v, ",") {
 		if s = strings.TrimSpace(s); s != "" {
@@ -148,6 +170,7 @@ func list(v string) []string {
 	return out
 }
 
+// turns a config filename into a valid hostname
 func hostname(path string) string {
 	h := strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' {
@@ -164,72 +187,74 @@ func hostname(path string) string {
 	return h
 }
 
-func wait(dev *device.Device, peers []string, d time.Duration) error {
-	for _, h := range peers {
-		var pk device.NoisePublicKey
-		if err := pk.FromHex(h); err != nil {
+// waits until every peer has completed a handshake
+func waitForHandshake(dev *device.Device, peers []string, timeout time.Duration) error {
+	for _, hexKey := range peers {
+		var pubKey device.NoisePublicKey
+		if err := pubKey.FromHex(hexKey); err != nil {
 			return err
 		}
-		if p := dev.LookupPeer(pk); p != nil {
-			p.SendKeepalive()
+		if peer := dev.LookupPeer(pubKey); peer != nil {
+			peer.SendKeepalive()
 		}
 	}
-	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
-		s, err := dev.IpcGet()
+	for end := time.Now().Add(timeout); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		status, err := dev.IpcGet()
 		if err != nil {
 			return err
 		}
-		if strings.Count(s, "last_handshake_time_sec=") == len(peers) && !strings.Contains(s, "last_handshake_time_sec=0\n") {
+		if strings.Count(status, "last_handshake_time_sec=") == len(peers) && !strings.Contains(status, "last_handshake_time_sec=0\n") {
 			return nil
 		}
 	}
-	return fmt.Errorf("no response within %s", d)
+	return fmt.Errorf("no response within %s", timeout)
 }
 
+// manually parses a wg-quick style config, returning what the namespace needs plus the config in wireguard's own format (uapi)
 func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, routes []string) {
 	f, err := os.Open(path)
 	must("read "+path, err)
 	defer f.Close()
 	mtu = 1420
-	var dev, out, pb strings.Builder
-	sec, pk, nip := "", "", 0
-	flush := func() {
-		if sec != "peer" {
+	var ifaceConf, peersConf, peerConf strings.Builder
+	section, pubKey, allowedCount := "", "", 0
+	finishPeer := func() {
+		if section != "peer" {
 			return
 		}
 		n := len(peers) + 1
-		if pk == "" {
+		if pubKey == "" {
 			fatalf("No PublicKey for peer %d in %s.", n, path)
 		}
-		if nip == 0 {
+		if allowedCount == 0 {
 			fatalf("No AllowedIPs for peer %d in %s.", n, path)
 		}
-		peers = append(peers, pk)
-		fmt.Fprintf(&out, "public_key=%s\n%s", pk, pb.String())
-		pk, nip = "", 0
-		pb.Reset()
+		peers = append(peers, pubKey)
+		fmt.Fprintf(&peersConf, "public_key=%s\n%s", pubKey, peerConf.String())
+		pubKey, allowedCount = "", 0
+		peerConf.Reset()
 	}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(strings.SplitN(sc.Text(), "#", 2)[0])
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(strings.SplitN(scanner.Text(), "#", 2)[0])
 		if line == "" {
 			continue
 		}
 		if strings.HasPrefix(line, "[") {
-			flush()
-			sec = strings.ToLower(strings.Trim(line, "[]"))
+			finishPeer()
+			section = strings.ToLower(strings.Trim(line, "[]"))
 			continue
 		}
-		k, v, ok := strings.Cut(line, "=")
+		key, val, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
-		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
-		switch sec + "." + k {
+		key, val = strings.ToLower(strings.TrimSpace(key)), strings.TrimSpace(val)
+		switch section + "." + key {
 		case "interface.privatekey":
-			fmt.Fprintf(&dev, "private_key=%s\n", hx("PrivateKey", v))
+			fmt.Fprintf(&ifaceConf, "private_key=%s\n", keyToHex("PrivateKey", val))
 		case "interface.address":
-			for _, s := range list(v) {
+			for _, s := range splitList(val) {
 				a, err := netip.ParseAddr(strings.SplitN(s, "/", 2)[0])
 				if err != nil {
 					fatalf("Invalid Address %q.", s)
@@ -237,51 +262,51 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 				addrs = append(addrs, netip.PrefixFrom(a, a.BitLen()).String())
 			}
 		case "interface.dns":
-			for _, s := range list(v) {
+			for _, s := range splitList(val) {
 				if a, err := netip.ParseAddr(s); err == nil {
 					dns = append(dns, a.String())
 				}
 			}
 		case "interface.mtu":
-			if mtu, err = strconv.Atoi(v); err != nil {
-				fatalf("Invalid MTU %q.", v)
+			if mtu, err = strconv.Atoi(val); err != nil {
+				fatalf("Invalid MTU %q.", val)
 			}
 		case "peer.publickey":
-			pk = hx("PublicKey", v)
+			pubKey = keyToHex("PublicKey", val)
 		case "peer.presharedkey":
-			fmt.Fprintf(&pb, "preshared_key=%s\n", hx("PresharedKey", v))
+			fmt.Fprintf(&peerConf, "preshared_key=%s\n", keyToHex("PresharedKey", val))
 		case "peer.endpoint":
-			ua, err := net.ResolveUDPAddr("udp", v)
+			udpAddr, err := net.ResolveUDPAddr("udp", val)
 			if err != nil {
-				fatalf("Cannot resolve Endpoint %q: %s.", v, why(err))
+				fatalf("Cannot resolve Endpoint %q: %s.", val, why(err))
 			}
-			ap := ua.AddrPort()
-			fmt.Fprintf(&pb, "endpoint=%s\n", netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+			addrPort := udpAddr.AddrPort()
+			fmt.Fprintf(&peerConf, "endpoint=%s\n", netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port()))
 		case "peer.allowedips":
-			for _, s := range list(v) {
-				p, err := netip.ParsePrefix(s)
+			for _, s := range splitList(val) {
+				prefix, err := netip.ParsePrefix(s)
 				if err != nil {
 					fatalf("Invalid AllowedIPs %q.", s)
 				}
-				fmt.Fprintf(&pb, "allowed_ip=%s\n", p.Masked())
-				nip++
-				if r := p.Masked().String(); !slices.Contains(routes, r) {
+				fmt.Fprintf(&peerConf, "allowed_ip=%s\n", prefix.Masked())
+				allowedCount++
+				if r := prefix.Masked().String(); !slices.Contains(routes, r) {
 					routes = append(routes, r)
 				}
 			}
 		case "peer.persistentkeepalive":
-			if v == "off" {
+			if val == "off" {
 				break
 			}
-			n, err := strconv.ParseUint(v, 10, 16)
+			n, err := strconv.ParseUint(val, 10, 16)
 			if err != nil {
-				fatalf("Invalid PersistentKeepalive %q.", v)
+				fatalf("Invalid PersistentKeepalive %q.", val)
 			}
-			fmt.Fprintf(&pb, "persistent_keepalive_interval=%d\n", n)
+			fmt.Fprintf(&peerConf, "persistent_keepalive_interval=%d\n", n)
 		}
 	}
-	must("read "+path, sc.Err())
-	flush()
+	must("read "+path, scanner.Err())
+	finishPeer()
 	if len(addrs) == 0 {
 		fatalf("No Address in the [Interface] section of %s.", path)
 	}
@@ -291,6 +316,7 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 	if len(dns) == 0 {
 		dns = []string{"1.1.1.1"}
 	}
+	// drop routes for ip versions the interface has no address for
 	routes = slices.DeleteFunc(routes, func(r string) bool {
 		is4 := netip.MustParsePrefix(r).Addr().Is4()
 		return !slices.ContainsFunc(addrs, func(a string) bool { return netip.MustParsePrefix(a).Addr().Is4() == is4 })
@@ -301,7 +327,7 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 			warn("DNS server %s is not routed through the tunnel (check AllowedIPs and Address), so DNS lookups will fail.", d)
 		}
 	}
-	return addrs, dns, mtu, dev.String() + out.String(), peers, routes
+	return addrs, dns, mtu, ifaceConf.String() + peersConf.String(), peers, routes
 }
 
 func must(what string, err error) {
@@ -316,6 +342,7 @@ func try(what string, err error) {
 	}
 }
 
+// makes target appear to contain data inside this namespace, without changing the real file
 func bind(target, data string) error {
 	if err := unix.Mount(tmpName, "/tmp", "tmpfs", 0, "mode=0755"); err != nil {
 		return err
@@ -331,29 +358,32 @@ func bind(target, data string) error {
 	return unix.Mount(f, target, "", unix.MS_BIND, "")
 }
 
+// creates the tun device and returns its file descriptor
 func tunfd() (int, error) {
 	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
-	ifr, _ := unix.NewIfreq(ifname)
-	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
-	if err = unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
+	ifreq, _ := unix.NewIfreq(ifname)
+	ifreq.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
+	if err = unix.IoctlIfreq(fd, unix.TUNSETIFF, ifreq); err != nil {
 		unix.Close(fd)
 		return -1, err
 	}
 	return fd, nil
 }
 
+// creates a veth pair and returns a raw socket on the far end, which then behaves like a tun device
 func vethfd(mtu int) (int, error) {
-	p := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: ifname + "p"}}
-	v := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: ifname, HardwareAddr: mac}, PeerName: p.Name, PeerMTU: uint32(mtu)}
-	err := netlink.LinkAdd(v)
+	peer := &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: ifname + "p"}}
+	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: ifname, HardwareAddr: mac}, PeerName: peer.Name, PeerMTU: uint32(mtu)}
+	err := netlink.LinkAdd(veth)
 	if err == nil {
-		err = netlink.LinkSetARPOff(v)
+		// nothing on the far end can answer address lookups
+		err = netlink.LinkSetARPOff(veth)
 	}
 	if err == nil {
-		err = netlink.LinkSetUp(p)
+		err = netlink.LinkSetUp(peer)
 	}
 	if err != nil {
 		return -1, err
@@ -363,18 +393,19 @@ func vethfd(mtu int) (int, error) {
 		return -1, err
 	}
 	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err == nil {
-		err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: unix.ETH_P_ALL << 8, Ifindex: p.Index})
+		err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: unix.ETH_P_ALL << 8, Ifindex: peer.Index})
 	}
 	if err == nil {
-		ev := [2]uint32{0x17, 0}
-		ifr := struct {
+		// turn off checksum offload, so packets leave with complete checksums
+		ethtoolValue := [2]uint32{ethtoolSetTxChecksum, 0}
+		ifreq := struct {
 			name [unix.IFNAMSIZ]byte
 			data unsafe.Pointer
 			_    [16]byte
-		}{data: unsafe.Pointer(&ev)}
-		copy(ifr.name[:], ifname)
-		if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&ifr))); e != 0 {
-			err = e
+		}{data: unsafe.Pointer(&ethtoolValue)}
+		copy(ifreq.name[:], ifname)
+		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&ifreq))); errno != 0 {
+			err = errno
 		}
 	}
 	if err != nil {
@@ -384,17 +415,19 @@ func vethfd(mtu int) (int, error) {
 	return fd, nil
 }
 
+// runs inside the new namespace: sets up networking, hands the device to the parent, then becomes the shell
 func child(mtu int, addrs, dns []string, host string, routes []string, run string) {
 	try("make mounts private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
 	try("replace /etc/resolv.conf", bind("/etc/resolv.conf", "nameserver "+strings.Join(dns, "\nnameserver ")+"\n"))
-	if ns, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
-		ls := strings.Split(string(ns), "\n")
-		for i, l := range ls {
-			if strings.HasPrefix(l, "hosts:") {
-				ls[i] = "hosts: files dns"
+	// make name lookups use only /etc/hosts and the tunnel's dns, skipping local resolvers
+	if nsswitch, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
+		lines := strings.Split(string(nsswitch), "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(line, "hosts:") {
+				lines[i] = "hosts: files dns"
 			}
 		}
-		if s := strings.Join(ls, "\n"); s != string(ns) {
+		if s := strings.Join(lines, "\n"); s != string(nsswitch) {
 			try("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", s))
 		}
 	}
@@ -404,33 +437,36 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 		fd, err = vethfd(mtu)
 	}
 	must("create "+ifname, err)
-	lo, err := netlink.LinkByName("lo")
+	loopback, err := netlink.LinkByName("lo")
 	must("find the loopback interface", err)
-	must("bring up the loopback interface", netlink.LinkSetUp(lo))
-	l, err := netlink.LinkByName(ifname)
+	must("bring up the loopback interface", netlink.LinkSetUp(loopback))
+	link, err := netlink.LinkByName(ifname)
 	must("find "+ifname, err)
-	must("set the MTU of "+ifname, netlink.LinkSetMTU(l, mtu))
-	must("bring up "+ifname, netlink.LinkSetUp(l))
+	must("set the MTU of "+ifname, netlink.LinkSetMTU(link, mtu))
+	must("bring up "+ifname, netlink.LinkSetUp(link))
 	for _, a := range addrs {
-		na, err := netlink.ParseAddr(a)
+		addr, err := netlink.ParseAddr(a)
 		must("parse address "+a, err)
-		na.Flags = unix.IFA_F_NODAD
-		must("add address "+a, netlink.AddrAdd(l, na))
+		addr.Flags = unix.IFA_F_NODAD
+		must("add address "+a, netlink.AddrAdd(link, addr))
 	}
 	for _, r := range routes {
 		_, dst, err := net.ParseCIDR(r)
 		must("parse route "+r, err)
-		must("add a route to "+r, netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Scope: netlink.SCOPE_LINK, Dst: dst}))
+		must("add a route to "+r, netlink.RouteAdd(&netlink.Route{LinkIndex: link.Attrs().Index, Scope: netlink.SCOPE_LINK, Dst: dst}))
 	}
+	// allow ping without root
 	gid := strconv.Itoa(os.Getgid())
 	os.WriteFile("/proc/sys/net/ipv4/ping_group_range", []byte(gid+" "+gid), 0)
+	// the shell gets no extra capabilities
 	must("drop privileges", unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0))
-	must("hand "+ifname+" to WireGuard", unix.Sendmsg(3, []byte{0}, unix.UnixRights(fd), nil, 0))
+	must("hand "+ifname+" to WireGuard", unix.Sendmsg(parentSocketFD, []byte{0}, unix.UnixRights(fd), nil, 0))
 	unix.Close(fd)
-	if n, _ := unix.Read(3, make([]byte, 1)); n != 1 {
+	// wait for the parent to say the tunnel is up
+	if n, _ := unix.Read(parentSocketFD, make([]byte, 1)); n != 1 {
 		os.Exit(exitFail)
 	}
-	unix.Close(3)
+	unix.Close(parentSocketFD)
 	sh := os.Getenv("SHELL")
 	if sh == "" || unix.Access(sh, unix.X_OK) != nil {
 		sh = "/bin/sh"
@@ -443,16 +479,17 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 	must("run "+sh, syscall.Exec(sh, argv, os.Environ()))
 }
 
+// returns the name of the tunnel this process is already in, or "" if none
 func inTunnel() string {
 	if t := os.Getenv(envName); t != "" {
 		return t
 	}
-	m, err := os.ReadFile("/proc/self/mountinfo")
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		return ""
 	}
-	for l := range strings.SplitSeq(string(m), "\n") {
-		if _, fs, ok := strings.Cut(l, " - "); ok && strings.HasPrefix(fs, "tmpfs "+tmpName+" ") {
+	for line := range strings.SplitSeq(string(mountinfo), "\n") {
+		if _, fs, ok := strings.Cut(line, " - "); ok && strings.HasPrefix(fs, "tmpfs "+tmpName+" ") {
 			h, _ := os.Hostname()
 			return h
 		}
@@ -461,9 +498,10 @@ func inTunnel() string {
 }
 
 func main() {
-	if _, err := unix.GetsockoptInt(3, unix.SOL_SOCKET, unix.SO_TYPE); err == nil && len(os.Args) == 8 && os.Args[1] == "__ns" {
+	// when re-run inside the new namespace, act as the child
+	if _, err := unix.GetsockoptInt(parentSocketFD, unix.SOL_SOCKET, unix.SO_TYPE); err == nil && len(os.Args) == 8 && os.Args[1] == "__ns" {
 		mtu, _ := strconv.Atoi(os.Args[2])
-		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], list(os.Args[6]), os.Args[7])
+		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], splitList(os.Args[6]), os.Args[7])
 	}
 	usage := fmt.Sprintf("Usage: %s [-s] <wg.conf|dir> [-c command]", os.Args[0])
 	var args []string
@@ -474,6 +512,7 @@ func main() {
 			quiet = true
 		case a == "-c":
 			rest := slices.Clone(os.Args[i+1:])
+			// quote each argument so they survive being joined into one shell command
 			if len(rest) > 1 {
 				for j, r := range rest {
 					rest[j] = "'" + strings.ReplaceAll(r, "'", `'\''`) + "'"
@@ -501,27 +540,29 @@ func main() {
 	}
 	path := args[0]
 	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
-		es, err := os.ReadDir(path)
+		entries, err := os.ReadDir(path)
 		must("read "+path, err)
-		var cs []string
-		for _, e := range es {
+		var confs []string
+		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(e.Name(), ".conf") {
-				cs = append(cs, filepath.Join(path, e.Name()))
+				confs = append(confs, filepath.Join(path, e.Name()))
 			}
 		}
-		if len(cs) == 0 {
+		if len(confs) == 0 {
 			fatalf("No .conf files in %s.", path)
 		}
-		path = cs[rand.IntN(len(cs))]
+		path = confs[rand.IntN(len(confs))]
 		info("36", "Using "+path+".")
 	}
 	addrs, dns, mtu, uapi, peers, routes := parse(path)
 	host := hostname(path)
-	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	sockPair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	must("create a socket pair", err)
-	cf := os.NewFile(uintptr(sp[1]), "sock")
+	parentSock := sockPair[0]
+	childSock := os.NewFile(uintptr(sockPair[1]), "sock")
+	// spawn the child inside the namespace with the required capabilities and mappings
 	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), host, strings.Join(routes, ","), run)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdin, os.Stdout, os.Stderr, []*os.File{cf}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdin, os.Stdout, os.Stderr, []*os.File{childSock}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
@@ -529,6 +570,7 @@ func main() {
 		AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_NET_ADMIN, unix.CAP_NET_RAW},
 		Pdeathsig:   syscall.SIGKILL,
 	}
+	// keep this thread alive, since the child is killed when it exits
 	runtime.LockOSThread()
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, syscall.EPERM) {
@@ -536,7 +578,7 @@ func main() {
 		}
 		fatalf("Cannot create the namespace: %s.", why(err))
 	}
-	cf.Close()
+	childSock.Close()
 	var dev *device.Device
 	fail := func(format string, a ...any) {
 		if dev != nil {
@@ -546,12 +588,13 @@ func main() {
 		cmd.Wait()
 		fatalf(format, a...)
 	}
-	oob := make([]byte, unix.CmsgSpace(4))
-	_, oobn, _, _, err := unix.Recvmsg(sp[0], make([]byte, 1), oob, 0)
+	// receive the device file descriptor from the child
+	ctrlMsg := make([]byte, unix.CmsgSpace(4))
+	_, ctrlLen, _, _, err := unix.Recvmsg(parentSock, make([]byte, 1), ctrlMsg, 0)
 	if err != nil {
 		fail("Namespace setup failed: %s.", why(err))
 	}
-	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+	msgs, err := unix.ParseSocketControlMessage(ctrlMsg[:ctrlLen])
 	var fds []int
 	if err == nil && len(msgs) > 0 {
 		fds, err = unix.ParseUnixRights(&msgs[0])
@@ -559,10 +602,12 @@ func main() {
 	if err != nil || len(fds) == 0 {
 		fail("Namespace setup failed: %s was not received.", ifname)
 	}
-	_, serr := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_TYPE)
+	// a socket means the child fell back to veth
+	_, sockoptErr := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_TYPE)
+	isVeth := sockoptErr == nil
 	unix.SetNonblock(fds[0], true)
 	logger := &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf}
-	dev = device.NewDevice(&tunFile{os.NewFile(uintptr(fds[0]), "tun"), mtu, make(chan tun.Event), serr == nil}, conn.NewDefaultBind(), logger)
+	dev = device.NewDevice(&tunFile{os.NewFile(uintptr(fds[0]), "tun"), mtu, make(chan tun.Event), isVeth}, conn.NewDefaultBind(), logger)
 	if err := dev.IpcSet(uapi); err != nil {
 		fail("Cannot configure WireGuard: %s.", why(err))
 	}
@@ -570,10 +615,11 @@ func main() {
 		fail("Cannot start WireGuard: %s.", why(err))
 	}
 	info("34", "Connecting...")
-	if err := wait(dev, peers, 5*time.Second); err != nil {
+	if err := waitForHandshake(dev, peers, 5*time.Second); err != nil {
 		fail("Handshake failed: %s.", why(err))
 	}
 	info("32", "Success! Tunnel up.")
+	// ctrl+c and such go to the shell and do not kill the process
 	signal.Ignore(os.Interrupt, syscall.SIGQUIT)
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
@@ -582,7 +628,8 @@ func main() {
 			cmd.Process.Signal(s)
 		}
 	}()
-	if _, err := unix.Write(sp[0], []byte{1}); err != nil {
+	// tell the child to start the shell
+	if _, err := unix.Write(parentSock, []byte{1}); err != nil {
 		fail("Cannot start the shell: %s.", why(err))
 	}
 	cmd.Wait()
@@ -591,6 +638,7 @@ func main() {
 	os.Exit(exitCode(cmd.ProcessState))
 }
 
+// returns the exit code a shell would report, including 128+n for death by signal
 func exitCode(ps *os.ProcessState) int {
 	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 		return 128 + int(ws.Signal())
