@@ -303,6 +303,8 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 				fatalf("Invalid PersistentKeepalive %q.", val)
 			}
 			fmt.Fprintf(&peerConf, "persistent_keepalive_interval=%d\n", n)
+		default:
+			warn("Ignoring unsupported key %s in %s.", key, path)
 		}
 	}
 	must("read "+path, scanner.Err())
@@ -344,7 +346,7 @@ func try(what string, err error) {
 
 // stands in for sudo and similar commands inside the namespace
 const noRootScript = `#!/bin/sh
-echo -e '\033[91mUnable to run '$0' while inside namespace!\033[0m' >&2
+printf '\033[91mUnable to run %s while inside namespace!\033[0m\n' "${0##*/}" >&2
 exit 1
 `
 
