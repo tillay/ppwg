@@ -342,17 +342,23 @@ func try(what string, err error) {
 	}
 }
 
-// makes target appear to contain data inside this namespace, without changing the real file
-func bind(target, data string) error {
+// stands in for sudo and similar commands inside the namespace
+const noRootScript = `#!/bin/sh
+echo -e '\033[91mUnable to run '$0' while inside namespace!\033[0m' >&2
+exit 1
+`
+
+// fake the contents of files inside the namespace without changing the real file
+func bind(target, data string, mode os.FileMode) error {
 	if err := unix.Mount(tmpName, "/tmp", "tmpfs", 0, "mode=0755"); err != nil {
 		return err
 	}
 	defer unix.Unmount("/tmp", unix.MNT_DETACH)
 	f := filepath.Join("/tmp", filepath.Base(target))
-	if err := os.WriteFile(f, []byte(data), 0o644); err != nil {
+	if err := os.WriteFile(f, []byte(data), mode); err != nil {
 		return err
 	}
-	if err := os.Chmod(f, 0o644); err != nil {
+	if err := os.Chmod(f, mode); err != nil {
 		return err
 	}
 	return unix.Mount(f, target, "", unix.MS_BIND, "")
@@ -418,7 +424,7 @@ func vethfd(mtu int) (int, error) {
 // runs inside the new namespace: sets up networking, hands the device to the parent, then becomes the shell
 func child(mtu int, addrs, dns []string, host string, routes []string, run string) {
 	try("make mounts private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
-	try("replace /etc/resolv.conf", bind("/etc/resolv.conf", "nameserver "+strings.Join(dns, "\nnameserver ")+"\n"))
+	try("replace /etc/resolv.conf", bind("/etc/resolv.conf", "nameserver "+strings.Join(dns, "\nnameserver ")+"\n", 0o644))
 	// make name lookups use only /etc/hosts and the tunnel's dns, skipping local resolvers
 	if nsswitch, err := os.ReadFile("/etc/nsswitch.conf"); err == nil {
 		lines := strings.Split(string(nsswitch), "\n")
@@ -428,7 +434,20 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 			}
 		}
 		if s := strings.Join(lines, "\n"); s != string(nsswitch) {
-			try("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", s))
+			try("replace /etc/nsswitch.conf", bind("/etc/nsswitch.conf", s, 0o644))
+		}
+	}
+	// these won't work inside namespaces, so replace their cryptic errors with a readable one
+	if os.Getuid() != 0 {
+		for _, name := range []string{"sudo", "su", "doas", "pkexec"} {
+			path, err := exec.LookPath(name)
+			if err != nil {
+				continue
+			}
+			// skip non-setuid files, since su can be a symlink to a shared binary like busybox
+			if fi, err := os.Stat(path); err == nil && fi.Mode()&os.ModeSetuid != 0 {
+				try("replace "+path, bind(path, noRootScript, 0o755))
+			}
 		}
 	}
 	must("set the hostname", unix.Sethostname([]byte(host)))
