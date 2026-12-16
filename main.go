@@ -101,12 +101,21 @@ func (t *tunFile) Write(bufs [][]byte, offset int) (int, error) {
 	return len(bufs), nil
 }
 
-var quiet bool
+// set by -s and -S (matching curl's functionality)
+var quiet, showErrors bool
 
 const exitFail = 125
 
 func fatalf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, format+"\n", a...)
+	if !quiet || showErrors {
+		fmt.Fprintf(os.Stderr, format+"\n", a...)
+	}
+	os.Exit(exitFail)
+}
+
+// reports a mistake in the command line itself, which is shown even with -s
+func usageError(problem string) {
+	fmt.Fprintf(os.Stderr, "%sUsage: %s [-sS] <wg.conf|dir> [-c command]\n", problem, os.Args[0])
 	os.Exit(exitFail)
 }
 
@@ -139,7 +148,7 @@ func info(color, s string) {
 }
 
 func warn(format string, a ...any) {
-	say("33", "Warning: "+fmt.Sprintf(format, a...))
+	info("33", "Warning: "+fmt.Sprintf(format, a...))
 }
 
 // prints a colored message on a clean line
@@ -263,9 +272,12 @@ func parse(path string) (addrs, dns []string, mtu int, uapi string, peers, route
 			}
 		case "interface.dns":
 			for _, s := range splitList(val) {
-				if a, err := netip.ParseAddr(s); err == nil {
-					dns = append(dns, a.String())
+				a, err := netip.ParseAddr(s)
+				if err != nil {
+					warn("Ignoring DNS entry %q in %s, only IP addresses are supported.", s, path)
+					continue
 				}
+				dns = append(dns, a.String())
 			}
 		case "interface.mtu":
 			if mtu, err = strconv.Atoi(val); err != nil {
@@ -387,7 +399,6 @@ func vethfd(mtu int) (int, error) {
 	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: ifname, HardwareAddr: mac}, PeerName: peer.Name, PeerMTU: uint32(mtu)}
 	err := netlink.LinkAdd(veth)
 	if err == nil {
-		// nothing on the far end can answer address lookups
 		err = netlink.LinkSetARPOff(veth)
 	}
 	if err == nil {
@@ -441,7 +452,7 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 	}
 	// these won't work inside namespaces, so replace their cryptic errors with a readable one
 	if os.Getuid() != 0 {
-		for _, name := range []string{"sudo", "su", "doas", "pkexec"} {
+		for _, name := range []string{"sudo", "su", "doas"} {
 			path, err := exec.LookPath(name)
 			if err != nil {
 				continue
@@ -478,7 +489,7 @@ func child(mtu int, addrs, dns []string, host string, routes []string, run strin
 	}
 	// allow ping without root
 	gid := strconv.Itoa(os.Getgid())
-	os.WriteFile("/proc/sys/net/ipv4/ping_group_range", []byte(gid+" "+gid), 0)
+	try("allow ping without root", os.WriteFile("/proc/sys/net/ipv4/ping_group_range", []byte(gid+" "+gid), 0))
 	// the shell gets no extra capabilities
 	must("drop privileges", unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0))
 	must("hand "+ifname+" to WireGuard", unix.Sendmsg(parentSocketFD, []byte{0}, unix.UnixRights(fd), nil, 0))
@@ -520,17 +531,18 @@ func inTunnel() string {
 
 func main() {
 	// when re-run inside the new namespace, act as the child
-	if _, err := unix.GetsockoptInt(parentSocketFD, unix.SOL_SOCKET, unix.SO_TYPE); err == nil && len(os.Args) == 8 && os.Args[1] == "__ns" {
+	if _, err := unix.GetsockoptInt(parentSocketFD, unix.SOL_SOCKET, unix.SO_TYPE); err == nil && len(os.Args) == 10 && os.Args[1] == "__ns" {
+		quiet, showErrors = os.Args[8] == "true", os.Args[9] == "true"
 		mtu, _ := strconv.Atoi(os.Args[2])
 		child(mtu, strings.Split(os.Args[3], ","), strings.Split(os.Args[4], ","), os.Args[5], splitList(os.Args[6]), os.Args[7])
 	}
-	usage := fmt.Sprintf("Usage: %s [-s] <wg.conf|dir> [-c command]", os.Args[0])
 	var args []string
 	run := ""
 	for i := 1; i < len(os.Args); i++ {
 		switch a := os.Args[i]; {
-		case a == "-s":
-			quiet = true
+		case len(a) > 1 && strings.TrimRight(a, "sS") == "-":
+			quiet = quiet || strings.Contains(a, "s")
+			showErrors = showErrors || strings.Contains(a, "S")
 		case a == "-c":
 			rest := slices.Clone(os.Args[i+1:])
 			// quote each argument so they survive being joined into one shell command
@@ -540,11 +552,11 @@ func main() {
 				}
 			}
 			if run = strings.Join(rest, " "); strings.TrimSpace(run) == "" {
-				fatalf("-c needs a command.\n%s", usage)
+				usageError("-c needs a command.\n")
 			}
 			i = len(os.Args)
 		case len(a) > 1 && a[0] == '-':
-			fatalf("Unknown option %s.\n%s", a, usage)
+			usageError("Unknown option " + a + ".\n")
 		default:
 			args = append(args, a)
 		}
@@ -557,7 +569,7 @@ func main() {
 		warn("Already inside tunnel %s%s.", t, s)
 	}
 	if len(args) != 1 {
-		fatalf("%s", usage)
+		usageError("")
 	}
 	path := args[0]
 	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
@@ -582,7 +594,7 @@ func main() {
 	parentSock := sockPair[0]
 	childSock := os.NewFile(uintptr(sockPair[1]), "sock")
 	// spawn the child inside the namespace with the required capabilities and mappings
-	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), host, strings.Join(routes, ","), run)
+	cmd := exec.Command("/proc/self/exe", "__ns", strconv.Itoa(mtu), strings.Join(addrs, ","), strings.Join(dns, ","), host, strings.Join(routes, ","), run, strconv.FormatBool(quiet), strconv.FormatBool(showErrors))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = os.Stdin, os.Stdout, os.Stderr, []*os.File{childSock}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
@@ -607,6 +619,9 @@ func main() {
 		}
 		cmd.Process.Kill()
 		cmd.Wait()
+		if cmd.ProcessState.ExitCode() == exitFail {
+			os.Exit(exitFail)
+		}
 		fatalf(format, a...)
 	}
 	// receive the device file descriptor from the child
@@ -626,7 +641,9 @@ func main() {
 	// a socket means the child fell back to veth
 	_, sockoptErr := unix.GetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_TYPE)
 	isVeth := sockoptErr == nil
-	unix.SetNonblock(fds[0], true)
+	if err := unix.SetNonblock(fds[0], true); err != nil {
+		fail("Cannot set up %s: %s.", ifname, why(err))
+	}
 	logger := &device.Logger{Verbosef: device.DiscardLogf, Errorf: device.DiscardLogf}
 	dev = device.NewDevice(&tunFile{os.NewFile(uintptr(fds[0]), "tun"), mtu, make(chan tun.Event), isVeth}, conn.NewDefaultBind(), logger)
 	if err := dev.IpcSet(uapi); err != nil {

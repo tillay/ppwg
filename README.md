@@ -9,6 +9,7 @@ This tool makes it quick to set up a VPN connection for a single process, withou
 - Linux with unprivileged user namespaces enabled
 - Either a TUN or veth virtual network interface
 - Go 1.26+ (Optional if using prebuilt binary)
+- At least one functional wireguard .conf file to use
 - Internet connection
 
 ## Install
@@ -28,10 +29,11 @@ sudo mv ppwg /usr/local/bin/
 ## Usage
 
 ```
-ppwg [-s] <wg.conf|dir> [-c command]
+ppwg [-sS] <wg.conf|dir> [-c command]
 ```
 
-- `-s` hides status messages
+- `-s` hides all of ppwg's messages, including warnings and errors
+- `-S` used with `-s` (`-sS`) still shows errors, like in curl
 - `-c` runs a command instead of an interactive shell
 - Give a path to a wireguard conf file or directory containing at least one .conf file as an argument. If a directory is provided with multiple .conf files, ppwg will choose one at random.
 - Exit the shell with the `exit` command to close the tunnel. If using `-c` it will autoexit when the command finishes, or you can CTRL+C it to end it early and the tunnel will close automatically. 
@@ -71,7 +73,7 @@ This uses a standard Wireguard config with one `[Interface]` section and one or 
   Optional: PresharedKey, PersistentKeepalive
 ```
 
-Note: `wg-quick` keys like `PostUp`, `Table` and `ListenPort` are not supported.
+Note: `wg-quick` keys like `PostUp`, `Table` and `ListenPort` are not supported. It will warn if it sees any unexpected keys. 
 
 ## Troubleshooting
 
